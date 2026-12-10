@@ -21,6 +21,30 @@ async function scopeReservations(reserva) {
   if(members.some(row=>Number(row.cliente_id)!==Number(reserva.cliente_id))) throw httpError(409,'Grupo inconsistente. Solicite revisão da arena.');
   return members;
 }
+async function pixBalanceCents(reserva) {
+  const members = await db.allAsync(`
+    SELECT r.cliente_id, r.status, r.status_pagamento, r.valor_total,
+           COALESCE(SUM(p.valor), 0) AS paid, COUNT(p.id) AS payment_count
+    FROM Reservas anchor
+    JOIN Reservas r ON r.tenant_id=anchor.tenant_id
+      AND (r.id=anchor.id OR (NULLIF(anchor.grupo_id, '') IS NOT NULL AND r.grupo_id=anchor.grupo_id))
+    LEFT JOIN Pagamentos p ON p.reserva_id=r.id
+    WHERE anchor.id=? AND anchor.tenant_id=? AND anchor.cliente_id IS ?
+      AND NULLIF(anchor.grupo_id, '') IS ?
+    GROUP BY r.id
+  `, [reserva.id, reserva.tenant_id, reserva.cliente_id, reserva.grupo_id || null]);
+  if (!members.length || members.some(row => row.cliente_id !== reserva.cliente_id)) return null;
+
+  let balance = 0;
+  for (const row of members) {
+    if (['Cancelada', 'Cancelamento pendente'].includes(row.status)) continue;
+    if (row.status_pagamento === 'Pago' && row.payment_count === 0) continue;
+    if (!Number.isSafeInteger(row.valor_total) || row.valor_total < 0 ||
+        !Number.isSafeInteger(row.paid) || row.paid < 0) return null;
+    balance += Math.max(0, row.valor_total - row.paid);
+  }
+  return Number.isSafeInteger(balance) ? balance : null;
+}
 async function settle(gatewayRef,payload={}) {
   await ensureSecuritySchema(db);
   return db.transaction(async()=>{
@@ -88,4 +112,4 @@ async function reverse(gatewayRef,refundedAmount) {
     if(desired===credit.amount_cents) await db.runAsync("UPDATE TransacoesGateway SET status='Estornado' WHERE gateway_ref=?",[gatewayRef]);
   });
 }
-module.exports={settle,recompute,scopeReservations,reverse};
+module.exports={settle,recompute,scopeReservations,pixBalanceCents,reverse};

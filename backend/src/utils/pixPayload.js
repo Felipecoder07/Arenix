@@ -45,10 +45,13 @@ function gerarPixEMV({ chave, nome, cidade = 'SAO PAULO', valor, txid = '***' })
   ];
 
   const payloadString = payloadParts.join('') + '6304';
+  return `${payloadString}${checksum(payloadString)}`;
+}
 
+function checksum(payload) {
   let crc = 0xFFFF;
-  for (let i = 0; i < payloadString.length; i++) {
-    crc ^= (payloadString.charCodeAt(i) << 8);
+  for (let i = 0; i < payload.length; i++) {
+    crc ^= (payload.charCodeAt(i) << 8);
     for (let j = 0; j < 8; j++) {
       if ((crc & 0x8000) !== 0) {
         crc = (crc << 1) ^ 0x1021;
@@ -59,8 +62,41 @@ function gerarPixEMV({ chave, nome, cidade = 'SAO PAULO', valor, txid = '***' })
     }
   }
 
-  const crcHex = (crc & 0xFFFF).toString(16).toUpperCase().padStart(4, '0');
-  return `${payloadString}${crcHex}`;
+  return crc.toString(16).toUpperCase().padStart(4, '0');
 }
 
-module.exports = { gerarPixEMV };
+function lerCamposEMV(payload) {
+  const fields = new Map();
+  for (let offset = 0; offset < payload.length;) {
+    const header = payload.slice(offset, offset + 4);
+    if (!/^\d{4}$/.test(header)) return null;
+    const tag = header.slice(0, 2);
+    const end = offset + 4 + Number(header.slice(2));
+    if (end > payload.length || fields.has(tag)) return null;
+    fields.set(tag, payload.slice(offset + 4, end));
+    offset = end;
+  }
+
+  return fields;
+}
+
+// Read the amount from the top-level EMV field of an Arenix static payload.
+function lerValorPixEMVCentavos(payload) {
+  if (typeof payload !== 'string' || payload.length > 300) return null;
+  const fields = lerCamposEMV(payload);
+  if (!fields) return null;
+  const crc = fields.get('63');
+  const account = lerCamposEMV(fields.get('26') || '');
+  if (!/^[\dA-F]{4}$/.test(crc || '') || !payload.endsWith(`6304${crc}`) || checksum(payload.slice(0, -4)) !== crc ||
+      fields.get('00') !== '01' || fields.get('53') !== '986' || fields.get('58') !== 'BR' ||
+      !/^\d{4}$/.test(fields.get('52') || '') || !fields.get('59') || !fields.get('60') ||
+      account?.get('00') !== 'BR.GOV.BCB.PIX' || !account.get('01')?.trim() ||
+      (fields.has('01') && fields.get('01') !== '11')) return null;
+
+  const amount = fields.get('54');
+  if (!/^\d+\.\d{2}$/.test(amount || '')) return null;
+  const cents = Number(amount.replace('.', ''));
+  return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
+}
+
+module.exports = { gerarPixEMV, lerValorPixEMVCentavos };

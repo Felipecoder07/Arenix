@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - preparacao-producao
+      - simulacao-final
   pull_request:
     types: [opened, synchronize, reopened]
 

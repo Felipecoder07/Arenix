@@ -1,6 +1,7 @@
 const logger = require('../utils/safeLogger').forModule('clientesController');
 const db = require('../config/database');
 const logAuditEvent = require('../utils/auditLogger');
+const { balanceSql } = require('../services/paymentSummaryService');
 
 const listarClientes = async (req, res) => {
   try {
@@ -12,7 +13,7 @@ const listarClientes = async (req, res) => {
         c.id, c.nome, c.email, c.telefone, c.ativo, c.criado_em,
         COUNT(CASE WHEN r.status != 'Cancelada' THEN r.id ELSE NULL END) as reservas_count,
         MAX(CASE WHEN r.status != 'Cancelada' THEN r.data_reserva ELSE NULL END) as ultima_visita,
-        AVG(CASE WHEN r.status != 'Cancelada' THEN r.valor_total ELSE NULL END) as ticket_medio
+        AVG(CASE WHEN r.status != 'Cancelada' THEN r.valor_total ELSE NULL END) / 100.0 as ticket_medio
       FROM Clientes c
       LEFT JOIN Reservas r ON r.cliente_id = c.id AND r.tenant_id = c.tenant_id
       WHERE c.tenant_id = ? AND c.ativo = ?
@@ -108,19 +109,24 @@ const obterCliente = async (req, res) => {
     if (!cliente) return res.status(404).json({ error: 'Cliente não encontrado.' });
 
     const countRes = await db.getAsync('SELECT COUNT(*) as count FROM Reservas WHERE cliente_id = ? AND tenant_id = ? AND status != "Cancelada"', [id, tenant_id]);
-    const saldo = await db.getAsync('SELECT SUM(valor_total) as total FROM Reservas WHERE cliente_id = ? AND tenant_id = ? AND status_pagamento = "Pendente" AND status != "Cancelada"', [id, tenant_id]);
+    const saldo = await db.getAsync(`
+      SELECT COALESCE(SUM(MAX(0, ${balanceSql})), 0) / 100.0 AS total
+      FROM Reservas r
+      WHERE r.cliente_id = ? AND r.tenant_id = ? AND r.status_pagamento IN ('Pendente', 'Parcial')
+    `, [id, tenant_id]);
 
     const reservas = await db.allAsync(`
-      SELECT r.id, r.data_reserva, r.hora_inicio, r.status, r.status_pagamento, r.valor_total, q.nome as quadra_nome 
+      SELECT r.id, r.data_reserva, r.hora_inicio, r.status, r.status_pagamento,
+             r.valor_total / 100.0 AS valor_total, q.nome AS quadra_nome
       FROM Reservas r 
-      JOIN Quadras q ON r.quadra_id = q.id 
+      JOIN Quadras q ON r.quadra_id = q.id AND r.tenant_id = q.tenant_id
       WHERE r.cliente_id = ? AND r.tenant_id = ? 
       ORDER BY r.data_reserva DESC, r.hora_inicio DESC 
       LIMIT 5
     `, [id, tenant_id]);
 
     cliente.reservasCount = countRes ? countRes.count : 0;
-    cliente.saldoDevedor = saldo && saldo.total ? saldo.total : 0;
+    cliente.saldoDevedor = saldo.total;
     cliente.ultimasReservas = reservas || [];
 
     res.json(cliente);

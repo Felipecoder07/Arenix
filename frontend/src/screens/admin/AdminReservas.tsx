@@ -127,6 +127,29 @@ const parseCurrencyToFloat = (value: string) => {
   return Number.parseFloat(clean) || 0;
 };
 
+type PixChargeResponse = {
+  gateway_ref: string;
+  qr_code?: string;
+  qr_code_base64?: string;
+  copia_cola?: string;
+  manual_confirmation?: boolean;
+  is_estatico?: boolean;
+  expira_em?: string;
+  valor_total?: number;
+};
+
+function pixChargeFromResponse(response: PixChargeResponse, amount: number) {
+  return {
+    gatewayRef: response.gateway_ref,
+    qrCode: response.qr_code ||
+      (response.qr_code_base64 ? `data:image/png;base64,${response.qr_code_base64}` : ''),
+    copiaCola: response.copia_cola || '',
+    manual: Boolean(response.manual_confirmation || response.is_estatico),
+    expiresAt: response.expira_em ? Date.parse(response.expira_em) : null,
+    amount: response.valor_total ?? amount,
+  };
+}
+
 const getWeekRange = (dateStr: string) => {
   const d = new Date(dateStr + 'T12:00:00');
   const day = d.getDay(); // 0 = Domingo, 1 = Segunda, etc.
@@ -363,9 +386,11 @@ export function AdminReservas() {
   >(null);
 
   // Estados de Gateway Pix
-  const [gatewayRef, setGatewayRef] = useState('');
-  const [qrCode, setQrCode] = useState('');
-  const [copiaCola, setCopiaCola] = useState('');
+  const [pixCharge, setPixCharge] = useState<ReturnType<typeof pixChargeFromResponse> | null>(null);
+  const [expiredPixCharge, setExpiredPixCharge] = useState<typeof pixCharge>(null);
+  const pixExpired = pixCharge !== null && pixCharge === expiredPixCharge;
+  const [confirmingPix, setConfirmingPix] = useState(false);
+  const confirmingPixRequest = useRef(false);
 
   // Estados dos Formulários
   const [nrClienteBusca, setNrClienteBusca] = useState('');
@@ -520,27 +545,42 @@ export function AdminReservas() {
   }, [selectedDate, scope]);
 
   useEffect(() => {
-    if (activeModal !== 'pix-gateway' || !selectedReserva || !gatewayRef) return;
+    if (activeModal !== 'pix-gateway' || !pixCharge || pixCharge.expiresAt === null) return;
+    const expiryTimer = setTimeout(() => setExpiredPixCharge(pixCharge), Math.max(0, pixCharge.expiresAt - Date.now()));
+    return () => clearTimeout(expiryTimer);
+  }, [activeModal, pixCharge]);
 
-    const interval = setInterval(async () => {
+  useEffect(() => {
+    if (activeModal !== 'pix-gateway' || !selectedReserva || !pixCharge?.gatewayRef || pixCharge.manual) return;
+    let active = true;
+    let checking = false;
+
+    const checkStatus = async () => {
+      if (!active || checking) return;
+      checking = true;
       try {
-        const res = await fetch(`/api/pagamentos/gateway/status/${selectedReserva.id}`, { headers: {} });
+        const res = await fetch(`/api/pagamentos/gateway/status/${selectedReserva.id}?gateway_ref=${encodeURIComponent(pixCharge.gatewayRef)}`);
         if (res.ok) {
           const resData = await res.json();
-          if (resData.status_pagamento === 'Pago' || resData.status_pagamento === 'Parcial') {
-            showToast(`Pagamento Pix de R$ ${resData.total_pago?.toFixed(2)} verificado e confirmado!`, 'success');
+          if (active && resData.transacao_status === 'Pago') {
+            active = false;
+            showToast('Pagamento Pix confirmado no caixa!', 'success');
             setActiveModal(null);
             setSelectedReserva(null);
-            fetchGrade();
+            void fetchGrade();
           }
         }
       } catch (e) {
         console.error('Erro no polling do Pix:', e);
+      } finally {
+        checking = false;
       }
-    }, 3000);
+    };
 
-    return () => clearInterval(interval);
-  }, [activeModal, selectedReserva, gatewayRef, fetchGrade]);
+    void checkStatus();
+    const interval = setInterval(checkStatus, 3000);
+    return () => { active = false; clearInterval(interval); };
+  }, [activeModal, selectedReserva, pixCharge, fetchGrade]);
 
   useEffect(() => {
     const fetchGerais = async () => {
@@ -933,13 +973,7 @@ export function AdminReservas() {
           };
 
           setSelectedReserva(novaReservaObj);
-          setPagValor(valPago.toFixed(2));
-          setGatewayRef(cobrancaJson.gateway_ref);
-          setQrCode(
-            cobrancaJson.qr_code ||
-              (cobrancaJson.qr_code_base64 ? `data:image/png;base64,${cobrancaJson.qr_code_base64}` : '')
-          );
-          setCopiaCola(cobrancaJson.copia_cola || '');
+          setPixCharge(pixChargeFromResponse(cobrancaJson, valPago));
           setActiveModal('pix-gateway');
           resetNrForm();
           fetchGrade();
@@ -1058,12 +1092,7 @@ export function AdminReservas() {
           throw new Error(dataJson.error || 'Erro ao gerar cobrança Pix.');
         }
 
-        setGatewayRef(dataJson.gateway_ref);
-        setQrCode(
-          dataJson.qr_code ||
-            (dataJson.qr_code_base64 ? `data:image/png;base64,${dataJson.qr_code_base64}` : '')
-        );
-        setCopiaCola(dataJson.copia_cola || '');
+        setPixCharge(pixChargeFromResponse(dataJson, valorNumerico));
         setActiveModal('pix-gateway');
         showToast('Cobrança Pix Online gerada com sucesso!', 'success');
       } catch (e) {
@@ -3005,12 +3034,13 @@ export function AdminReservas() {
 
       {/* MODAL: PIX GATEWAY */}
       <div className={`modal-overlay ${activeModal === 'pix-gateway' ? 'open' : ''}`}>
-        {selectedReserva && (
+        {activeModal === 'pix-gateway' && selectedReserva && pixCharge && (
           <div className="modal" style={{ maxWidth: '420px', textAlign: 'center' }}>
             <div className="modal-header">
               <h2 className="modal-title">Pagamento via Pix</h2>
               <button
                 className="modal-close"
+                disabled={confirmingPix}
                 onClick={() => {
                   setActiveModal(null);
                   setSelectedReserva(null);
@@ -3035,11 +3065,13 @@ export function AdminReservas() {
                 Reserva #{selectedReserva.id} &middot; <strong>{selectedReserva.cliente_nome}</strong> <br />
                 Valor da Cobrança:{' '}
                 <strong style={{ color: 'var(--paid)' }}>
-                  {pagValor ? `R$ ${pagValor}` : formatCurrency(selectedReserva.valor_total)}
+                  {formatCurrency(pixCharge.amount)}
                 </strong>
               </div>
 
-              {qrCode ? (
+              {pixExpired ? (
+                <p role="status">Este QR expirou. Aguarde a confirmação ou consulte a cobrança antes de tentar pagar.</p>
+              ) : pixCharge.qrCode ? (
                 <div
                   style={{
                     width: '180px',
@@ -3055,7 +3087,7 @@ export function AdminReservas() {
                   }}
                 >
                   <img
-                    src={qrCode}
+                    src={pixCharge.qrCode}
                     alt="QR Code Pix"
                     style={{ width: '100%', height: '100%', objectFit: 'contain' }}
                   />
@@ -3066,11 +3098,11 @@ export function AdminReservas() {
                 </div>
               )}
 
-              <p style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '14px' }}>
-                Apresente o QR Code acima para o cliente escanear no app do banco dele.
-              </p>
+              {!pixExpired && <p style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '14px' }}>
+                {pixCharge.manual ? 'Pix por chave. Confira o recebimento no banco antes de registrar.' : 'Apresente o QR Code ao cliente e aguarde a confirmação da cobrança.'}
+              </p>}
 
-              {copiaCola && (
+              {!pixExpired && pixCharge.copiaCola && (
                 <div style={{ width: '100%', textAlign: 'left', marginBottom: '16px' }}>
                   <label
                     style={{
@@ -3087,7 +3119,7 @@ export function AdminReservas() {
                     <input
                       type="text"
                       readOnly
-                      value={copiaCola}
+                      value={pixCharge.copiaCola}
                       style={{
                         flex: 1,
                         fontSize: '11px',
@@ -3102,7 +3134,7 @@ export function AdminReservas() {
                       type="button"
                       className="btn-ghost btn-sm"
                       onClick={() => {
-                        navigator.clipboard.writeText(copiaCola);
+                        navigator.clipboard.writeText(pixCharge.copiaCola);
                         showToast('Chave Pix copiada para a área de transferência!', 'success');
                       }}
                     >
@@ -3115,6 +3147,7 @@ export function AdminReservas() {
             <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
               <button
                 className="btn-ghost"
+                disabled={confirmingPix}
                 onClick={() => {
                   setActiveModal(null);
                   setSelectedReserva(null);
@@ -3122,30 +3155,37 @@ export function AdminReservas() {
               >
                 Fechar
               </button>
-              <button
+              {pixCharge.manual && <button
                 className="btn-primary"
+                disabled={confirmingPix}
                 onClick={async () => {
-                  if (!selectedReserva) return;
+                  if (confirmingPixRequest.current) return;
+                  confirmingPixRequest.current = true;
+                  setConfirmingPix(true);
                   try {
-                    const valNum = parseCurrencyToFloat(pagValor) || selectedReserva.valor_total;
                     const res = await fetch('/api/pagamentos', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ reserva_id: selectedReserva.id, valor: valNum, metodo: 'Pix' }),
+                      body: JSON.stringify({ reserva_id: selectedReserva.id, valor: pixCharge.amount, metodo: 'Pix' }),
                     });
-                    if (res.ok) {
-                      showToast('Pagamento confirmado manualmente com sucesso!', 'success');
-                      setActiveModal(null);
-                      setSelectedReserva(null);
-                      fetchGrade();
+                    if (!res.ok) {
+                      const body = await res.json();
+                      throw new Error(body.error || 'Falha ao registrar o recebimento Pix.');
                     }
+                    showToast('Pagamento confirmado manualmente com sucesso!', 'success');
+                    setActiveModal(null);
+                    setSelectedReserva(null);
+                    void fetchGrade();
                   } catch (err) {
                     showToast(errorMessage(err), 'error');
+                  } finally {
+                    confirmingPixRequest.current = false;
+                    setConfirmingPix(false);
                   }
                 }}
               >
                 Confirmar no Caixa
-              </button>
+              </button>}
             </div>
           </div>
         )}

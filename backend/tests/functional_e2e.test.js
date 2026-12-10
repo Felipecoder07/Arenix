@@ -79,6 +79,84 @@ it('gestor entra pela tela, consulta clientes e sai com revogacao efetiva', asyn
   expect(replay.status()).toBe(401);
 }, 60000);
 
+it('mostra em reais o ticket, o saldo e o histórico de uma reserva de três horas no painel Clientes', async () => {
+  const session = await fixture.login(app, fixture.actors.admin);
+  const booking = await fixture.auth(request(app).post('/api/reservas'), session).send({
+    cliente_id: 2,
+    quadra_id: 1,
+    data_reserva: '2099-12-20',
+    hora_inicio: '10:00',
+    hora_fim: '13:00',
+  }).expect(201);
+  expect(booking.body).toMatchObject({ valor_total: 300, status_pagamento: 'Pendente' });
+  expect(await db.getAsync('SELECT valor_total FROM Reservas WHERE id=?', [booking.body.reserva_id]))
+    .toEqual({ valor_total: 30000 });
+
+  await page.goto(sites[0].origin + '/login');
+  await page.getByLabel('E-mail', { exact: true }).fill(`u${fixture.actors.admin}@example.test`);
+  await page.getByLabel('Senha', { exact: true }).fill(fixture.PASSWORD);
+  await page.getByRole('button', { name: 'Entrar', exact: true }).click();
+  await page.waitForURL('**/admin/dashboard');
+  await page.getByRole('link', { name: 'Clientes', exact: true }).click();
+  await page.locator('[data-pencil-name="Linha Cliente Third"]').click();
+  const amountInReais = /^R\$\s*300,00$/;
+  await page.locator('[data-pencil-name="Valor Perfil Ticket médio"]').filter({ hasText: amountInReais }).waitFor();
+
+  await page.getByRole('button', { name: 'Abrir perfil completo' }).click();
+  const profile = page.locator('[data-pencil-name="Modal Ver Cliente"]');
+  await profile.locator('[data-pencil-name="Valor Mini Cliente Saldo"]').filter({ hasText: amountInReais }).waitFor();
+  const history = profile.locator('[data-pencil-name="Histórico de Reservas Cliente"]');
+  await history.getByText('20/12/2099 · 10:00', { exact: true }).waitFor();
+  await history.getByText(amountInReais).waitFor();
+  expect(await profile.getByText(/R\$\s*30\.?000,00/).count()).toBe(0);
+}, 60000);
+
+it('exibe o Pix por chave de R$ 300 na Agenda e só lança 30000 centavos após a conferência', async () => {
+  const today = require('../src/utils/dateUtils').getTodayString('America/Sao_Paulo');
+  const tomorrow = new Date(`${today}T12:00:00Z`);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  const session = await fixture.login(app, fixture.actors.admin);
+  const booking = await fixture.auth(request(app).post('/api/reservas'), session).send({
+    cliente_id: 2,
+    quadra_id: 1,
+    data_reserva: tomorrow.toISOString().slice(0, 10),
+    hora_inicio: '10:00',
+    hora_fim: '13:00',
+  }).expect(201);
+  const id = booking.body.reserva_id;
+  expect(booking.body.valor_total).toBe(300);
+
+  await page.goto(sites[0].origin + '/login');
+  await page.getByLabel('E-mail', { exact: true }).fill(`u${fixture.actors.admin}@example.test`);
+  await page.getByLabel('Senha', { exact: true }).fill(fixture.PASSWORD);
+  await page.getByRole('button', { name: 'Entrar', exact: true }).click();
+  await page.waitForURL('**/admin/dashboard');
+  await page.goto(sites[0].origin + '/admin/reservas');
+  await page.getByTitle('Próximo dia').click();
+  await page.getByRole('region', { name: 'Próxima reserva' }).getByRole('button', { name: 'Registrar pagamento' }).click();
+  const modal = page.locator('.modal-overlay.open');
+  expect(await modal.getByLabel('Valor a pagar *').inputValue()).toBe('300,00');
+  await modal.getByLabel('Método de pagamento *').selectOption('Pix Online (Gateway)');
+  const gateway = page.waitForResponse(response => response.url().endsWith('/gateway/cobranca'));
+  await modal.getByRole('button', { name: 'Confirmar Pagamento', exact: true }).click();
+  const charge = await gateway;
+  expect(charge.ok()).toBe(true);
+  expect(charge.request().postDataJSON()).toEqual({ reserva_id: id, metodo: 'Pix', valor: 300 });
+  const body = await charge.json();
+  expect(body.manual_confirmation).toBe(true);
+  expect(require('../src/utils/pixPayload').lerValorPixEMVCentavos(body.copia_cola)).toBe(30000);
+  await modal.getByAltText('QR Code Pix').waitFor();
+  await modal.getByText(/^R\$\s*300,00$/).waitFor();
+  expect(await db.allAsync('SELECT valor FROM Pagamentos WHERE reserva_id=?', [id])).toEqual([]);
+
+  const pending = page.waitForResponse(response => response.url().endsWith('/api/pagamentos') && response.request().method() === 'POST');
+  await modal.getByRole('button', { name: 'Confirmar no Caixa' }).click();
+  const payment = await pending;
+  expect(payment.status()).toBe(201);
+  expect(payment.request().postDataJSON()).toEqual({ reserva_id: id, metodo: 'Pix', valor: 300 });
+  expect(await db.allAsync('SELECT valor, metodo FROM Pagamentos WHERE reserva_id=?', [id])).toEqual([{ valor: 30000, metodo: 'Pix' }]);
+}, 60000);
+
 async function athleteLogin() {
   const origin = sites[1].origin;
   await page.goto(origin + '/arena/arena-a');

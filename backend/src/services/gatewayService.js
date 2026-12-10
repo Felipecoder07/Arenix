@@ -26,11 +26,12 @@ const obterTokenGatewayArena = async (tenant_id) => {
 
 const { gerarPixEMV } = require('../utils/pixPayload');
 
-const criarCobrancaPixRaw = async (reserva_id, valor, tenant_id, intentKey) => {
+const criarCobrancaPixRaw = async (reserva_id, valor, tenant_id, intentKey, { requireProvider = false } = {}) => {
   const token = await obterTokenGatewayArena(tenant_id);
 
   // Sem token = verificar se a arena possui chave Pix cadastrada para gerar QR Code direto
   if (!token) {
+    if (requireProvider) throw paymentError('PIX_PROVIDER_REJECTED', { definitive: true });
     const arena = await db.getAsync('SELECT nome, chave_pix, titular_pix, cidade_pix FROM Arenas WHERE id = ?', [tenant_id]);
     if (arena && arena.chave_pix && arena.chave_pix.trim() !== '') {
       const chavePix = arena.chave_pix.trim();
@@ -297,7 +298,7 @@ const estornarPagamentoPix=async(reserva_id,tenant_id,{targets}={})=>{
 };
 
 const {withIntent}=require('./paymentIntentService');
-const criarCobrancaPix=(id,valor,tenant)=>withIntent('Pix',id,valor,tenant,key=>criarCobrancaPixRaw(id,valor,tenant,key));
+const criarCobrancaPix=(id,valor,tenant,options)=>withIntent('Pix',id,valor,tenant,key=>criarCobrancaPixRaw(id,valor,tenant,key,options));
 const criarCobrancaCartao=(id,valor,card,tenant)=>withIntent('Cartao',id,valor,tenant,key=>criarCobrancaCartaoRaw(id,valor,card,tenant,key));
 const criarCobrancaMaquineta=(id,valor,tenant)=>withIntent('Maquineta',id,valor,tenant,key=>criarCobrancaMaquinetaRaw(id,valor,tenant,key));
 

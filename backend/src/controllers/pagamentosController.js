@@ -11,7 +11,7 @@ const registrarPagamento=safe(async(req,res)=>{
  const result=await db.transaction(async()=>{
   const r=await db.getAsync('SELECT * FROM Reservas WHERE id=? AND tenant_id=?',[id,tenant]);
   if(!r) throw httpError(404,'Reserva nao encontrada.');
-  if(r.status==='Cancelada') throw httpError(400,'Reserva cancelada.');
+  if(['Cancelada','Cancelamento pendente'].includes(r.status)) throw httpError(400,'Reserva cancelada ou em cancelamento.');
   const paid=await db.getAsync('SELECT COALESCE(SUM(valor),0) AS total FROM Pagamentos WHERE reserva_id=?',[id]);
   if(amount>r.valor_total-paid.total) throw httpError(400,'Valor acima do saldo devedor.');
   const inserted=await db.runAsync('INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por) VALUES(?,?,?,?)',[id,amount,method,req.user.id]);

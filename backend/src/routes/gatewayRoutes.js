@@ -92,7 +92,7 @@ router.post('/cobranca', verifyToken, requirePermission('gateway.reservation'), 
 
     const { reserva, valorCobrar } = await validarReservaECalcularValorCobrar(reserva_id, req.user, valor);
     const cobranca = await gerarCobrancaPorMetodo(metodo, reserva_id, valorCobrar, card_data, reserva.tenant_id);
-    return res.json(cobranca);
+    return res.set('Cache-Control', 'no-store').json(cobranca);
 
   } catch (error) {
     logger.error('[Gateway Routes Error]', error);
@@ -120,8 +120,8 @@ router.get('/status/:reserva_id', verifyToken, requirePermission('gateway.reserv
       }
       transaction = await db.getAsync(`SELECT t.gateway_ref,t.status FROM TransacoesGateway t
         JOIN Reservas r ON r.id=t.reserva_id WHERE t.gateway_ref=? AND r.tenant_id=?
-        AND (r.id=? OR (? IS NOT NULL AND r.grupo_id=?))`,
-      [gatewayRef, reserva.tenant_id, reserva.id, reserva.grupo_id, reserva.grupo_id]);
+        AND (r.id=? OR (? != '' AND r.grupo_id=? AND r.cliente_id IS ?))`,
+      [gatewayRef, reserva.tenant_id, reserva.id, reserva.grupo_id, reserva.grupo_id, reserva.cliente_id]);
       if (!transaction) return res.status(404).json({ error: 'Cobranca nao encontrada para esta reserva.' });
     }
     await require('../services/paymentIntentService').consultPix(reserva_id, reserva.tenant_id);
@@ -145,13 +145,22 @@ router.get('/pix/:reserva_id', verifyToken, requirePermission('gateway.reservati
     const reserva = await db.getAsync('SELECT * FROM Reservas WHERE id=?', [id]);
     if (!reserva) return res.status(404).json({ error: 'Reserva não encontrada.' });
     await assertReservationAccess(req.user, reserva);
-    const { consultPix, cachedResponse } = require('../services/paymentIntentService');
-    const intent = await consultPix(id, reserva.tenant_id);
-    const current = await db.getAsync('SELECT status,status_pagamento FROM Reservas WHERE id=?', [id]);
-    const payable = current.status_pagamento !== 'Pago' && !['Cancelada', 'Cancelamento pendente'].includes(current.status);
-    res.json({ ...current, payment_state: intent?.state || 'none',
-      reference: intent ? reference(intent.id) : undefined,
-      pix: payable && intent ? cachedResponse(intent) : null });
+    const { consultPix, getPixIntent, recoverPix } = require('../services/paymentIntentService');
+    await consultPix(id, reserva.tenant_id);
+    const snapshot = await db.transaction(async () => {
+      const current = await db.getAsync('SELECT * FROM Reservas WHERE id=? AND tenant_id=?', [id, reserva.tenant_id]);
+      if (!current) return null;
+      await assertReservationAccess(req.user, current);
+      const intent = await getPixIntent(id, reserva.tenant_id);
+      const { status, status_pagamento } = current;
+      const payable = status_pagamento !== 'Pago' && !['Cancelada', 'Cancelamento pendente'].includes(status);
+      const pix = payable && intent?.state === 'pending' ? await recoverPix(current, intent) : null;
+      return { status, status_pagamento, payment_state: intent?.state || 'none',
+        payment_pending_review: Boolean(payable && intent && ['creating', 'pending', 'unknown'].includes(intent.state) && !pix),
+        reference: intent ? reference(intent.id) : undefined, pix };
+    });
+    if (!snapshot) return res.status(404).json({ error: 'Reserva não encontrada.' });
+    res.set('Cache-Control', 'no-store').json(snapshot);
   } catch (error) { res.status(error.status || 500).json(paymentErrorBody(error)); }
 });
 

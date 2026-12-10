@@ -27,7 +27,10 @@ export function PixRecovery({ recovery, onClose }: Readonly<{ recovery: Recovery
       const response = await apiFetch(recovery.url);
       const body = await response.json();
       if (!active.current) return;
-      if (!response.ok) throw new Error(body.error || 'Não foi possível consultar. Tente consultar novamente.');
+      if (!response.ok) {
+        if ([400, 401, 403, 404, 410].includes(response.status)) setPix(null);
+        throw new Error(body.error || 'Não foi possível consultar. Tente consultar novamente.');
+      }
       setNeedsReview(body.payment_error?.next_action === 'contact_support');
       if (body.pago || body.status_pagamento === 'Pago') {
         setPix(null);
@@ -37,7 +40,8 @@ export function PixRecovery({ recovery, onClose }: Readonly<{ recovery: Recovery
         setMessage(body.payment_error?.error || 'Esta cobrança foi encerrada. Confira a situação com a arena antes de pagar.');
       } else {
         const available = body.pix || (body.copia_cola ? body : null);
-        if (available) { setPix(available); setExpired(false); }
+        setPix(available);
+        setExpired(false);
         setMessage(available ? 'Cobrança recuperada. O pagamento ainda não foi confirmado.'
           : body.payment_error?.error || 'A cobrança continua em verificação. Aguarde e consulte novamente.');
       }
