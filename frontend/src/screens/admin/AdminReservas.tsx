@@ -1952,7 +1952,7 @@ export function AdminReservas() {
         {/* Painel Lateral de Reservas */}
         {scope !== 'semanal' && <div className="flex flex-col gap-[14px] w-full">
           {/* Próxima Reserva (Dark Pill Card) */}
-          {scope !== 'semanal' && <div role="region" aria-label="Próxima reserva" className="box-border w-full min-h-[164px] shrink-0 [box-shadow:0px_14px_30px_#07191525] flex flex-col gap-[8px] p-[20px] justify-between bg-[#071915] rounded-[24px] text-white">
+          <div role="region" aria-label="Próxima reserva" className="box-border w-full min-h-[164px] shrink-0 [box-shadow:0px_14px_30px_#07191525] flex flex-col gap-[8px] p-[20px] justify-between bg-[#071915] rounded-[24px] text-white">
             <div className="flex flex-col gap-[4px]">
               <div className="text-[13px] text-[#A7B6AE] font-[Inter,system-ui,sans-serif] font-normal">
                 Próxima reserva
@@ -2005,7 +2005,7 @@ export function AdminReservas() {
                 Detalhes
               </button>
             </div>}
-          </div>}
+          </div>
 
           {/* Alertas Operacionais (Atenção) */}
           <div className="box-border w-full min-h-[90px] shrink-0 flex flex-col gap-[6px] p-[18px] justify-start bg-[#FFFDF5] outline outline-1 outline-[#FFB545]/60 -outline-offset-1 rounded-[20px] shadow-xs">

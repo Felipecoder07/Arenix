@@ -9,7 +9,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('persistência de quadras', () => {
   it.each(['Nova quadra', 'Editar'])('permite limpar e redigitar o preço sem restaurar o valor ao abrir %s', async action => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => response(String(input) === '/api/quadras' ? [quadra] : {}));
+    const fetchMock = vi.fn(async (...[input]: Parameters<typeof fetch>) => response(String(input) === '/api/quadras' ? [quadra] : {}));
     vi.stubGlobal('fetch', fetchMock);
     render(<AdminConfiguracoesQuadras />);
     await screen.findByText('Quadra existente');
@@ -38,7 +38,7 @@ describe('persistência de quadras', () => {
   });
 
   it.each(['Nova quadra', 'Editar'])('bloqueia horários iguais ou invertidos ao abrir %s', async (action) => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => response(String(input) === '/api/quadras' ? [quadra] : {}));
+    const fetchMock = vi.fn(async (...[input]: Parameters<typeof fetch>) => response(String(input) === '/api/quadras' ? [quadra] : {}));
     vi.stubGlobal('fetch', fetchMock);
     render(<AdminConfiguracoesQuadras />);
     await screen.findByText('Quadra existente');

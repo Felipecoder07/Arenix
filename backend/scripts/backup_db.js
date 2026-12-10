@@ -1,33 +1,77 @@
 process.umask(0o077);
-const db = require('../src/config/database');
-const fs = require('fs');
-const path = require('path');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const sqlite = require('sqlite3');
+const { dataDir } = require('../src/config/runtimePaths');
 const logger = require('../src/utils/safeLogger').forModule('backup_db');
 
-const backupDir = process.env.BACKUP_DIR ? path.resolve(process.env.BACKUP_DIR) : path.join(__dirname, '../../data/backups');
+function openReadOnly(filename) {
+  return new Promise((resolve, reject) => {
+    const db = new sqlite.Database(filename, sqlite.OPEN_READONLY, error => {
+      if (error) reject(error);
+      else resolve(db);
+    });
+  });
+}
 
-const backupDb = async () => {
+async function readDatabase(filename, action) {
+  const db = await openReadOnly(filename);
   try {
-    process.umask(0o077);
-    if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-    }
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFile = path.join(backupDir, `backup_${timestamp}.sqlite`);
-
-    logger.log(`Iniciando backup para: ${backupFile}`);
-
-    // SQLite 'VACUUM INTO' cria uma cópia atômica consistente do banco de dados, sem bloqueios prolongados.
-    await db.runAsync(`VACUUM INTO ?`, [backupFile]);
-    fs.chmodSync(backupFile, 0o600);
-
-    logger.log(`Backup criado com sucesso: ${backupFile}`);
-    process.exit(0);
-  } catch (error) {
-    logger.error(`Falha ao criar backup: ${error.message}`);
-    process.exit(1);
+    return await action(db);
+  } finally {
+    await new Promise((resolve, reject) => db.close(error => error ? reject(error) : resolve()));
   }
-};
+}
 
-backupDb();
+async function verifyBackup(filename) {
+  await readDatabase(filename, async db => {
+    const integrity = await new Promise((resolve, reject) => {
+      db.all('PRAGMA integrity_check', (error, rows) => error ? reject(error) : resolve(rows));
+    });
+    if (integrity.length !== 1 || integrity[0].integrity_check !== 'ok') {
+      throw new Error('A cópia falhou na verificação de integridade.');
+    }
+    const requiredTables = ['Arenas', 'Usuarios', 'Reservas', 'FaturasSaaS', 'LogsAuditoria'];
+    const placeholders = requiredTables.map(() => '?').join(', ');
+    const tables = await new Promise((resolve, reject) => {
+      db.get(`SELECT COUNT(*) AS total FROM sqlite_master WHERE type = 'table' AND name IN (${placeholders})`,
+        requiredTables, (error, row) => error ? reject(error) : resolve(row));
+    });
+    if (tables.total !== requiredTables.length) throw new Error('A cópia não contém as tabelas essenciais do Arenix.');
+  });
+}
+
+async function backupDb() {
+  const source = path.join(dataDir(), 'courtmanager.sqlite');
+  const backupDir = process.env.BACKUP_DIR ? path.resolve(process.env.BACKUP_DIR) : path.resolve(__dirname, '../../data/backups');
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  let staging;
+  let temporaryFile;
+
+  try {
+    await readDatabase(source, async db => {
+      db.configure('busyTimeout', 30000);
+      await fs.mkdir(backupDir, { recursive: true, mode: 0o700 });
+      staging = await fs.mkdtemp(path.join(backupDir, '.backup-'));
+      temporaryFile = path.join(staging, 'database.sqlite');
+      await new Promise((resolve, reject) => {
+        db.run('VACUUM INTO ?', [temporaryFile], error => error ? reject(error) : resolve());
+      });
+    });
+
+    await verifyBackup(temporaryFile);
+    await fs.chmod(temporaryFile, 0o600);
+    const suffix = path.basename(staging).slice('.backup-'.length);
+    const backupFile = path.join(backupDir, `backup_${timestamp}_${suffix}.sqlite`);
+    await fs.rename(temporaryFile, backupFile);
+    logger.log(`Backup criado e verificado: ${backupFile}`);
+  } finally {
+    if (temporaryFile) await fs.rm(temporaryFile, { force: true });
+    if (staging) await fs.rmdir(staging);
+  }
+}
+
+backupDb().catch(error => {
+  logger.error(`Falha ao criar backup: ${error.message}`);
+  process.exitCode = 1;
+});

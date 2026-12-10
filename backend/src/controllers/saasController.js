@@ -1,11 +1,14 @@
 const logger = require('../utils/safeLogger').forModule('saasController');
-const {fetch} = require('../utils/providerHttp');
-const { encrypt, decrypt, secret: randomSecret, passwordError } = require('../utils/security');
+const { encrypt, decrypt, secret: randomSecret, passwordError, frontendUrl, httpError, publicError } = require('../utils/security');
 const db = require('../config/database');
+const { ensureSecuritySchema } = require('../config/securitySchema');
+const { revokeUser } = require('../services/sessionService');
 const bcrypt = require('bcrypt');
 const crypto = require("node:crypto");
 const logAuditEvent = require('../utils/auditLogger');
+const { logArenaAuditEvent } = logAuditEvent;
 const saasBillingService = require('../services/saasBillingService');
+const arenaInvitations = require('../services/arenaInvitationService');
 
 const getArenas = async (req, res) => {
   try {
@@ -42,129 +45,7 @@ const getArenas = async (req, res) => {
 
 const getMetrics = async (req, res) => {
   try {
-    const totalArenas = await db.getAsync(`SELECT COUNT(*) as total FROM Arenas WHERE status != -1`);
-    const arenasAtivas = await db.getAsync(`SELECT COUNT(*) as total FROM Arenas WHERE status = 1`);
-    const arenasBloqueadas = await db.getAsync(`SELECT COUNT(*) as total FROM Arenas WHERE status = 0`);
-    const totalClientes = await db.getAsync(`SELECT COUNT(*) as total FROM Clientes`);
-    const totalQuadras = await db.getAsync(`SELECT COUNT(*) as total FROM Quadras`);
-    const mrr = await db.getAsync(`
-      SELECT SUM(p.valor_mensal) as valor 
-      FROM Arenas a 
-      JOIN PlanosSaaS p ON a.plano_id = p.id 
-      WHERE a.status = 1 AND (a.trial_expira_em IS NULL OR date(a.trial_expira_em) <= date('now'))
-    `);
-
-    // 1. Arenas em Trial (criadas nos últimos 14 dias e ativas)
-    const arenasTrial = await db.getAsync(`
-      SELECT COUNT(*) as total 
-      FROM Arenas 
-      WHERE status = 1 AND criado_em >= date('now', '-14 days')
-    `);
-
-    // 2. Churn nos últimos 30 dias (arenas deletadas / total)
-    const deletadas30d = await db.getAsync(`
-      SELECT COUNT(*) as total 
-      FROM Arenas 
-      WHERE status = -1 AND criado_em >= date('now', '-30 days')
-    `);
-    const totalAtivasNum = arenasAtivas.total || 0;
-    const deletadasNum = deletadas30d.total || 0;
-    const churn = totalAtivasNum > 0 ? ((deletadasNum / (totalAtivasNum + deletadasNum)) * 100) : 0;
-
-    // 3. Reservas: Hoje, Esta Semana, Este Mês
-    const reservasHoje = await db.getAsync(`
-      SELECT COUNT(*) as total 
-      FROM Reservas 
-      WHERE data_reserva = date('now')
-    `);
-    const reservasSemana = await db.getAsync(`
-      SELECT COUNT(*) as total 
-      FROM Reservas 
-      WHERE data_reserva >= date('now', '-7 days')
-    `);
-    const reservasMes = await db.getAsync(`
-      SELECT COUNT(*) as total 
-      FROM Reservas 
-      WHERE data_reserva >= date('now', 'start of month')
-    `);
-
-    // 4. Gráfico de crescimento (Arenas criadas por mês nos últimos 12 meses)
-    const historicoArenas = await db.allAsync(`
-      SELECT strftime('%Y-%m', criado_em) as month, COUNT(*) as count 
-      FROM Arenas 
-      WHERE status != -1 AND criado_em >= date('now', '-12 months')
-      GROUP BY month 
-      ORDER BY month ASC
-    `);
-
-    // 5. Novas métricas de tendência (Real)
-    // A. Variação de Reservas (Hoje vs Ontem)
-    const reservasOntem = await db.getAsync(`
-      SELECT COUNT(*) as total 
-      FROM Reservas 
-      WHERE data_reserva = date('now', '-1 day')
-    `);
-    const tReservas = reservasHoje.total || 0;
-    const yReservas = reservasOntem.total || 0;
-    let reservasVariacao = 0;
-    if (yReservas > 0) {
-      reservasVariacao = Math.round(((tReservas - yReservas) / yReservas) * 100);
-    } else if (tReservas > 0) {
-      reservasVariacao = 100;
-    }
-
-    // B. Novos Clientes nos últimos 30 dias
-    const novosClientes30d = await db.getAsync(`
-      SELECT COUNT(*) as total 
-      FROM Clientes 
-      WHERE criado_em >= date('now', '-30 days')
-    `);
-
-    // C. Variação de MRR (Faturamento deste mês vs anterior)
-    const mrrNovoEsteMes = await db.getAsync(`
-      SELECT SUM(p.valor_mensal) as valor 
-      FROM Arenas a 
-      JOIN PlanosSaaS p ON a.plano_id = p.id 
-      WHERE a.status = 1 AND a.criado_em >= date('now', 'start of month')
-    `);
-    const mrrAtualVal = mrr.valor || 0;
-    const mrrNovoVal = mrrNovoEsteMes.valor || 0;
-    const mrrAnteriorVal = mrrAtualVal - mrrNovoVal;
-    let mrrVariacao = 0;
-    if (mrrAnteriorVal > 0) {
-      mrrVariacao = Number.parseFloat(((mrrNovoVal / mrrAnteriorVal) * 100).toFixed(1));
-    } else if (mrrNovoVal > 0) {
-      mrrVariacao = 100;
-    }
-
-    // 6. Histórico de faturamento real (últimos 6 meses de faturas pagas)
-    const faturamentoHistorico = await db.allAsync(`
-      SELECT strftime('%Y-%m', data_vencimento) as month, SUM(valor) as total 
-      FROM FaturasSaaS 
-      WHERE status = 'Paga' 
-      GROUP BY month 
-      ORDER BY month ASC 
-      LIMIT 6
-    `);
-
-    res.json({
-      totalArenas: totalArenas.total,
-      arenasAtivas: arenasAtivas.total,
-      arenasBloqueadas: arenasBloqueadas.total,
-      totalClientes: totalClientes.total,
-      totalQuadras: totalQuadras.total,
-      totalReceitaSaaS: (mrr.valor || 0) / 100,
-      arenasTrial: arenasTrial.total,
-      churnRate: Number.parseFloat(churn.toFixed(1)),
-      reservasHoje: reservasHoje.total,
-      reservasSemana: reservasSemana.total,
-      reservasMes: reservasMes.total,
-      growthChart: historicoArenas,
-      reservasVariacao,
-      clientesNovos30d: novosClientes30d.total,
-      mrrVariacao,
-      faturamentoHistorico: faturamentoHistorico.map(h => ({ ...h, total: h.total / 100 }))
-    });
+    res.json(await require('../services/saasMetricsService').collectMetrics());
   } catch (err) {
     logger.error(err);
     res.status(500).json({ error: 'Erro ao buscar métricas.' });
@@ -183,10 +64,10 @@ const createArena = async (req, res) => {
     const cadastro = await service.cadastrarArena({
       nome, adminNome: 'Admin ' + nome, email, telefone, endereco,
       planoId: plano_id === undefined ? 1 : plano_id, diaVencimento: dia_vencimento,
-      senhaHash: await bcrypt.hash(randomSecret(), 12), convite: true
+      senhaHash: await bcrypt.hash(randomSecret(), 12), convite: true,
+      masterActor: { id: req.user.id, ip: req.ip }
     });
-    const emailEnviado = await service.enviarConvite(cadastro);
-    logAuditEvent(req.user.id, 'SaaS: Arena Criada', 'Arena ID: ' + cadastro.tenantId, req.ip);
+    const emailEnviado = await arenaInvitations.enviar(cadastro.tentativaConvite);
     res.status(201).json({ message: 'Arena cadastrada com sucesso.', id: cadastro.tenantId, email_enviado: emailEnviado });
   } catch (err) {
     logger.error('Erro ao criar arena pelo Master:', err);
@@ -198,13 +79,25 @@ const createArena = async (req, res) => {
   }
 };
 
+const resendArenaInvitation = async (req, res) => {
+  try {
+    const result = await arenaInvitations.reenviar(req.params.id);
+    if (!result.email_enviado) return res.status(503).json({ ...result, error: result.ativacao_responsavel.resultado_envio === 'incerto'
+      ? 'Envio sem confirmação. Confira com o responsável antes de reenviar.' : 'Falha no envio do convite. Tente novamente.' });
+    return res.json(result);
+  } catch (err) {
+    if (!err.status) logger.error(err);
+    return res.status(err.status || 500).json({ error: publicError(err, 'Não foi possível reenviar o convite.') });
+  }
+};
+
 const toggleArenaStatus = async (req, res) => {
   const { id } = req.params;
   const { status, senha } = req.body; 
   const superAdminId = req.user.id;
 
-  if (status === undefined) {
-    return res.status(400).json({ error: 'Status não fornecido.' });
+  if (![0, 1].includes(status)) {
+    return res.status(400).json({ error: 'Informe o estado da arena como 0 ou 1.' });
   }
 
   if (!senha) {
@@ -218,11 +111,18 @@ const toggleArenaStatus = async (req, res) => {
     const isValid = await bcrypt.compare(senha, master.senha_hash);
     if (!isValid) return res.status(401).json({ error: 'Senha incorreta. Ação negada.' });
 
-    await db.runAsync(`UPDATE Arenas SET status = ?, motivo_bloqueio = ? WHERE id = ?`, [status, Number(status) === 0 ? 'manual' : null, id]);
-    logAuditEvent(req.user.id, 'SaaS: Status Alterado', `Arena ID: ${id}, Novo Status: ${status === 1 ? 'Ativa' : 'Bloqueada'}`, req.ip);
+    await db.transaction(async () => {
+      const arena = await db.getAsync('SELECT status, motivo_bloqueio FROM Arenas WHERE id=? AND status != -1', [id]);
+      if (!arena) throw httpError(404, 'Arena não encontrada.');
+      if (arena.status === status) return;
+      await db.runAsync('UPDATE Arenas SET status=?, motivo_bloqueio=? WHERE id=?', [status, status === 0 ? 'manual' : null, id]);
+      await db.runAsync('INSERT INTO LogsAuditoria (tenant_id, usuario_id, evento, detalhes, ip) VALUES (?, ?, ?, ?, ?)',
+        [id, superAdminId, status === 0 ? 'SaaS: Arena Bloqueada Manualmente' : 'SaaS: Arena Liberada Manualmente',
+          `Motivo anterior: ${arena.motivo_bloqueio || 'não registrado'}.`, req.ip]);
+    });
     res.json({ message: 'Status da arena atualizado com sucesso.' });
   } catch (err) {
-    res.status(500).json({ error: 'Erro ao atualizar status da arena.' });
+    res.status(err.status || 500).json({ error: publicError(err, 'Erro ao atualizar status da arena.') });
   }
 };
 
@@ -230,7 +130,7 @@ const getArenaById = async (req, res) => {
   const { id } = req.params;
   try {
     const arena = await db.getAsync(`
-      SELECT a.id, a.nome, a.email, a.telefone, a.endereco, a.status, a.criado_em, a.plano_id, a.dia_vencimento, p.nome as plano_nome,
+      SELECT a.id, a.nome, a.email, a.telefone, a.endereco, a.status, a.motivo_bloqueio, a.criado_em, a.plano_id, a.dia_vencimento, p.nome as plano_nome,
         CASE WHEN a.gateway_access_token IS NOT NULL AND a.gateway_access_token != '' THEN 1 ELSE 0 END AS gateway_conectado
       FROM Arenas a 
       LEFT JOIN PlanosSaaS p ON a.plano_id = p.id
@@ -243,10 +143,16 @@ const getArenaById = async (req, res) => {
     
     // Buscar todos os usuários do tipo staff (não clientes) para popular a aba do master
     const users = await db.allAsync(`
-      SELECT id, nome, email, perfil, ativo, criado_em 
-      FROM Usuarios 
-      WHERE tenant_id = ? AND perfil != 'Cliente'
-    `, [id]);
+      SELECT u.id, u.nome, u.email, u.perfil, u.ativo, login.last_access
+      FROM Usuarios u
+      LEFT JOIN (
+        SELECT usuario_id, strftime('%Y-%m-%dT%H:%M:%fZ', MAX(julianday(criado_em))) AS last_access
+        FROM LogsAuditoria
+        WHERE tenant_id = ? AND evento IN ('Login', 'Login bem-sucedido')
+        GROUP BY usuario_id
+      ) login ON login.usuario_id = u.id
+      WHERE u.tenant_id = ? AND u.perfil != 'Cliente'
+    `, [arena.id, arena.id]);
     
     const mappedUsers = users.map(u => ({
       id: String(u.id),
@@ -254,8 +160,11 @@ const getArenaById = async (req, res) => {
       email: u.email,
       role: u.perfil === 'Administrador' ? 'admin' : u.perfil === 'Gerente' ? 'gerente' : 'recepcionista',
       status: u.ativo === 1 ? 'ativa' : 'bloqueada',
-      lastAccess: u.criado_em
+      lastAccess: u.last_access
     }));
+
+    await logArenaAuditEvent(arena.id, req.user.id, 'SaaS: Inspeção de Arena', 'Detalhe da arena consultado.', req.ip)
+      .catch(err => logger.error('Falha ao registrar a inspeção da arena.', err));
 
     // Buscar logs de auditoria recentes específicos desta arena
     const logs = await db.allAsync(`
@@ -263,7 +172,7 @@ const getArenaById = async (req, res) => {
       FROM LogsAuditoria l
       LEFT JOIN Usuarios u ON l.usuario_id = u.id
       WHERE l.tenant_id = ?
-      ORDER BY l.criado_em DESC
+      ORDER BY l.criado_em DESC, l.id DESC
       LIMIT 100
     `, [id]);
 
@@ -276,15 +185,15 @@ const getArenaById = async (req, res) => {
       ip: l.ip || '0.0.0.0'
     }));
 
-    logAuditEvent(req.user.id, 'SaaS: Inspeção de Arena', `Modo inspeção aberto para Arena ID: ${id}`, req.ip);
-
     res.json({
       ...arena,
       quadras: totais ? totais.total : 0,
       clientes: clientes ? clientes.total : 0,
       administradores: mappedUsers.filter(u => u.role === 'admin'),
       usuarios: mappedUsers,
-      logs: mappedLogs
+      logs: mappedLogs,
+      ativacao_responsavel: await arenaInvitations.obterEstado(id),
+      bloqueio: await require('../services/saasDelinquencyService').detalharBloqueio(arena)
     });
   } catch (err) {
     res.status(500).json({ error: 'Erro ao buscar detalhes da arena.' });
@@ -319,9 +228,8 @@ const updateArena = async (req, res) => {
       if (req.body.plano_id !== undefined) {
         await require('../services/arenaPlanService').alterarPlano(id, req.body.plano_id);
       }
+      await logArenaAuditEvent(arena.id, req.user.id, 'SaaS: Arena Editada', 'Dados da arena atualizados.', req.ip);
     });
-    
-    logAuditEvent(req.user.id, 'SaaS: Arena Editada', `Arena ID: ${id}, Novo Nome: ${nome}`, req.ip);
 
     res.json({ message: 'Arena atualizada com sucesso.' });
   } catch (err) {
@@ -344,15 +252,20 @@ const deleteArena = async (req, res) => {
     const isValid = await bcrypt.compare(senha_master, master.senha_hash);
     if (!isValid) return res.status(401).json({ error: 'Senha incorreta. Exclusão negada.' });
 
-    await db.runAsync('UPDATE Arenas SET status = -1 WHERE id = ?', [id]);
-    await db.runAsync('DELETE FROM SessoesAtivas WHERE tenant_id = ?', [id]);
-    await db.runAsync("UPDATE Usuarios SET ativo = 0, email = email || '__deleted_' || strftime('%s','now') WHERE tenant_id = ? AND email NOT LIKE '%__deleted_%'", [id]);
-    
-    logAuditEvent(req.user.id, 'SaaS: Arena Excluída (Soft Delete, Liberação de E-mail e Limpeza de Sessões)', `Arena ID: ${id}`, req.ip);
+    await ensureSecuritySchema(db);
+    await db.transaction(async () => {
+      const removed = await db.runAsync('UPDATE Arenas SET status=-1 WHERE id=? AND status != -1', [id]);
+      if (!removed.changes) throw httpError(404, 'Arena não encontrada.');
+      await db.runAsync('UPDATE AuthSessions SET revoked=1 WHERE tenant_id=? OR usuario_id IN (SELECT id FROM Usuarios WHERE tenant_id=?)', [id, id]);
+      await db.runAsync('DELETE FROM SessoesAtivas WHERE tenant_id=?', [id]);
+      await db.runAsync("UPDATE Usuarios SET ativo=0, email=CASE WHEN instr(email, '__deleted_')=0 THEN email || '__deleted_' || strftime('%s','now') ELSE email END WHERE tenant_id=?", [id]);
+      await db.runAsync('INSERT INTO LogsAuditoria (tenant_id, usuario_id, evento, detalhes, ip) VALUES (?, ?, ?, ?, ?)',
+        [id, superAdminId, 'SaaS: Arena Excluída', 'Arena removida e sessões revogadas.', req.ip]);
+    });
 
     res.json({ message: 'Arena excluída (soft-delete) com sucesso.' });
   } catch (err) {
-    res.status(500).json({ error: 'Erro ao excluir arena.' });
+    res.status(err.status || 500).json({ error: publicError(err, 'Erro ao excluir arena.') });
   }
 };
 
@@ -369,8 +282,10 @@ const getPlanosSaaS = async (req, res) => {
 
 const updateArenaPlan = async (req, res) => {
   try {
-    await db.transaction(() => require('../services/arenaPlanService').alterarPlano(req.params.id, req.body.plano_id));
-    logAuditEvent(req.user.id, 'SaaS: Plano Alterado', 'Arena ID: ' + req.params.id, req.ip);
+    await db.transaction(async () => {
+      await require('../services/arenaPlanService').alterarPlano(req.params.id, req.body.plano_id);
+      await logArenaAuditEvent(req.params.id, req.user.id, 'SaaS: Plano Alterado', `Plano ID: ${req.body.plano_id}.`, req.ip);
+    });
     res.json({ message: 'Plano da arena atualizado com sucesso.' });
   } catch (err) {
     res.status(err.status || 500).json({ error: require('../utils/security').publicError(err, 'Erro ao alterar plano.') });
@@ -397,9 +312,8 @@ const payFaturaSaaS = async (req, res) => {
   const { id } = req.params; // ID da fatura
   const superAdminId = req.user.id;
   try {
-    const resultado = await require('../services/saasSettlementService').registrarPagamentoManual(id, superAdminId);
+    const resultado = await require('../services/saasSettlementService').registrarPagamentoManual(id, superAdminId, req.ip);
     const arenaReativada = resultado.arena_desbloqueada;
-    logAuditEvent(superAdminId, 'SaaS: Fatura Paga', 'Fatura #' + id + ' marcada como paga manualmente', req.ip);
 
     res.json({ 
       message: arenaReativada 
@@ -476,17 +390,18 @@ const handleSaaSWebhook=async(req,res)=>{
   if(!await require('../utils/mpWebhook').validateWebhook(req)) return res.sendStatus(401);
   const id=String(req.query['data.id']||req.body?.data?.id||'');
   if(!/^\d+$/.test(id)) return res.sendStatus(400);
-  const invoice=await db.getAsync('SELECT id FROM FaturasSaaS WHERE gateway_ref=?',[id]);
-  if(!invoice) return res.sendStatus(200);
-  const token=await saasBillingService.getMasterAccessToken();
-  if(!token) return res.sendStatus(503);
-  const response=await fetch('https://api.mercadopago.com/v1/payments/'+id,{headers:{Authorization:'Bearer '+token}});
-  if(!response.ok) return res.sendStatus(503);
-  const payment=await response.json();
-  if(payment.status==='approved') await saasBillingService.liquidarFaturaSaaS(id,payment);
-  if(['refunded','charged_back'].includes(payment.status)) await require('../services/saasSettlementService').registrarEstorno(id, payment);
+  await require('../services/saasPixService').applyProviderNotification(id);
   res.sendStatus(200);
  }catch(e){res.sendStatus(e.status||503);}
+};
+
+const invoiceReconciliation = consult => async (req, res) => {
+  try {
+    res.json(await require('../services/saasReconciliationService').detail(req.params.id, consult));
+  } catch (err) {
+    if (!err.status) logger.error(err);
+    res.status(err.status || 500).json({ error: publicError(err, 'Não foi possível consultar a fatura.') });
+  }
 };
 
 const getAllFaturasSaaS = async (req, res) => {
@@ -663,37 +578,68 @@ const getUsuariosSaaS = async (req, res) => {
   }
 };
 
+const auditManagedUser = (req, user, event, details) => db.runAsync(
+  'INSERT INTO LogsAuditoria (tenant_id, usuario_id, evento, detalhes, ip) VALUES (?, ?, ?, ?, ?)',
+  [user.tenant_id, req.user.id, event, `Usuário ID: ${user.id}. ${details}`, req.ip]
+);
+
 const toggleUsuarioStatus = async (req, res) => {
-  const { id } = req.params;
+  const ativo = req.body?.ativo;
+  if (ativo !== 0 && ativo !== 1) return res.status(400).json({ error: 'Informe ativo como 0 ou 1.' });
+
   try {
-    const user = await db.getAsync('SELECT nome, ativo FROM Usuarios WHERE id = ?', [id]);
-    if (!user) {
-      return res.status(404).json({ error: 'Usuário não encontrado.' });
-    }
-    const newStatus = user.ativo === 1 ? 0 : 1;
-    await db.runAsync('UPDATE Usuarios SET ativo = ? WHERE id = ?', [newStatus, id]);
-
-    logAuditEvent(req.user.id, 'SaaS: Status Usuário Alterado', `Usuário ID: ${id}, Nome: ${user.nome}, Novo Status: ${newStatus === 1 ? 'Ativo' : 'Inativo'}`, req.ip);
-
-    res.json({ message: 'Status do usuário alterado com sucesso.', ativo: newStatus });
+    await ensureSecuritySchema(db);
+    await db.transaction(async () => {
+      const user = await db.getAsync('SELECT id, ativo, perfil, tenant_id FROM Usuarios WHERE id = ?', [req.params.id]);
+      if (!user) throw httpError(404, 'Usuário não encontrado.');
+      if (user.perfil === 'SuperAdmin') throw httpError(403, 'O status de um SuperAdmin não pode ser alterado aqui.');
+      if (user.ativo !== ativo) await db.runAsync('UPDATE Usuarios SET ativo = ? WHERE id = ?', [ativo, user.id]);
+      if (ativo === 0 || user.ativo !== ativo) await revokeUser(user.id);
+      await auditManagedUser(req, user, 'SaaS: Status Usuário Alterado', `Estado solicitado: ${ativo === 1 ? 'Ativo' : 'Inativo'}.`);
+    });
+    res.json({ message: 'Status do usuário atualizado com sucesso.', ativo });
   } catch (err) {
-    logger.error(err);
-    res.status(500).json({ error: 'Erro ao alterar status do usuário.' });
+    if (!err.status) logger.error(err);
+    res.status(err.status || 500).json({ error: publicError(err, 'Erro ao alterar status do usuário.') });
   }
 };
 
-const resetUsuarioPassword=async(req,res)=>{
- try {
-  const user=await db.getAsync('SELECT id,email,perfil,activation_pending FROM Usuarios WHERE id=?',[req.params.id]);
-  if(!user) return res.sendStatus(404);
-  if(user.perfil==='SuperAdmin') return res.status(403).json({error:'Use a recuperação pessoal pelo e-mail cadastrado.'});
-  const code=await require('../services/recoveryService').createChallenge(user.id,user.activation_pending ? 'activation' : 'password');
-  const url=require('../utils/security').frontendUrl()+'/redefinir-senha?token='+code;
-  await require('../services/sessionService').revokeUser(user.id);
-  const enviado = await require('../services/emailService').sendEmail(user.email,'Redefinir senha','Defina sua senha (validade: 1 hora): '+url);
-  if (!enviado) return res.status(503).json({error:'Falha no envio do link. Tente novamente.'});
-  res.json({message:'Link individual de redefinicao enviado ao e-mail cadastrado.'});
- }catch(e){res.status(500).json({error:'Falha ao enviar recuperacao.'});}
+const resetUsuarioPassword = async (req, res) => {
+  let recovery;
+  try {
+    await ensureSecuritySchema(db);
+    recovery = await db.transaction(async () => {
+      const user = await db.getAsync('SELECT id, email, perfil, tenant_id, activation_pending FROM Usuarios WHERE id = ?', [req.params.id]);
+      if (!user) throw httpError(404, 'Usuário não encontrado.');
+      if (user.perfil === 'SuperAdmin') throw httpError(403, 'Use a recuperação pessoal pelo e-mail cadastrado.');
+      const origin = frontendUrl();
+      const tentativa = user.activation_pending && user.tenant_id ? await arenaInvitations.prepararParaUsuario(user.id) : null;
+      const code = tentativa ? null : await require('../services/recoveryService').createChallenge(user.id, user.activation_pending ? 'activation' : 'password');
+      await revokeUser(user.id);
+      await auditManagedUser(req, user, 'SaaS: Recuperação Solicitada', 'Sessões revogadas.');
+      return { user, tentativa, url: code ? `${origin}/redefinir-senha?token=${encodeURIComponent(code)}` : null };
+    });
+  } catch (err) {
+    if (!err.status) logger.error(err);
+    return res.status(err.status || 500).json({ error: publicError(err, 'Falha ao preparar a recuperação.') });
+  }
+
+  let enviado = false;
+  try {
+    enviado = recovery.tentativa ? await arenaInvitations.enviar(recovery.tentativa) : Boolean(await require('../services/emailService').sendEmail(
+      recovery.user.email, 'Redefinir senha', `Defina sua senha (validade: 1 hora): ${recovery.url}`
+    ));
+  } catch {
+    logger.warn('Falha ao enviar e-mail de recuperação pelo Master.');
+  }
+  try {
+    await auditManagedUser(req, recovery.user, 'SaaS: Envio de Recuperação', enviado ? 'Envio aceito pelo SMTP.' : 'O SMTP não confirmou o envio.');
+  } catch (err) {
+    logger.error('Falha ao registrar o resultado do envio de recuperação.', err);
+  }
+  const resultado = { sessoes_revogadas: true, email_enviado: enviado };
+  if (!enviado) return res.status(503).json({ ...resultado, error: 'Falha no envio do link. Tente novamente.' });
+  return res.json({ ...resultado, message: 'Link individual de redefinição enviado ao e-mail cadastrado.' });
 };
 
 const getUsuarioAcessos = async (req, res) => {
@@ -722,10 +668,10 @@ const getComunicadosSaaS = async (req, res) => {
              CASE WHEN c.destino = 'all' THEN 'Todas as arenas' ELSE a.nome END as audienceLabel
       FROM ComunicadosSaaS c
       LEFT JOIN Arenas a ON c.destino = a.id
-      WHERE c.ativo = 1
+      WHERE c.ativo = 1 OR ? = 1
       ORDER BY c.criado_em DESC
     `;
-    const rows = await db.allAsync(query);
+    const rows = await db.allAsync(query, [req.query.historico === '1' ? 1 : 0]);
     res.json(rows);
   } catch (err) {
     logger.error(err);
@@ -904,7 +850,8 @@ const triggerAutoBlockCron = async (req, res) => {
 };
 
 module.exports = { 
-  getArenas, getMetrics, toggleArenaStatus, getArenaById, 
+  getInvoiceReconciliation: invoiceReconciliation(false), consultInvoiceReconciliation: invoiceReconciliation(true),
+  getArenas, getMetrics, toggleArenaStatus, getArenaById, resendArenaInvitation,
   createArena, updateArena, deleteArena,
   getPlanosSaaS, updatePlanoSaaS, updateArenaPlan, getFaturasSaaS, getAllFaturasSaaS, payFaturaSaaS, getAuditoriaMaster,
   getActiveSessions, changeMasterPassword,

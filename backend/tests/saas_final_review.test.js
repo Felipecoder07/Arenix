@@ -103,14 +103,18 @@ it('uma baixa manual durante a chamada ao provedor não é sobrescrita pelo Pix'
       date_of_expiration: new Date(Date.now() + 3600000).toISOString(),
       point_of_interaction: { transaction_data: { qr_code: 'provider-qr' } } }) };
   });
-  await expect(billing.gerarPixFaturaSaaS(invoiceId)).rejects.toThrow(/alterada/);
+  await expect(billing.gerarPixFaturaSaaS(invoiceId)).rejects.toMatchObject({
+    message: expect.stringMatching(/alterada/), paymentCode: 'PIX_MANUAL_SETTLEMENT_REVIEW',
+  });
   expect(await invoice()).toMatchObject({ status: 'Paga', metodo_pagamento: 'Manual', copia_cola: null });
 });
 
 it('não troca a referência de um Pix ainda vinculado à fatura', async () => {
   respond(payment({ id: 992, status: 'pending', date_of_expiration: new Date(Date.now() + 3600000).toISOString(),
     point_of_interaction: { transaction_data: { qr_code: 'other-qr' } } }));
-  await expect(billing.gerarPixFaturaSaaS(invoiceId)).rejects.toThrow(/alterada/);
+  await expect(billing.gerarPixFaturaSaaS(invoiceId)).rejects.toMatchObject({
+    message: expect.stringMatching(/alterada/), paymentCode: 'PIX_INVOICE_REFERENCE_MISMATCH',
+  });
   expect((await invoice()).gateway_ref).toBe('991');
 });
 

@@ -19,7 +19,7 @@ const steps = [
   ['frontend-types', 'frontend', 'typecheck'],
   ['cliente-types', 'tela cliente', 'typecheck'],
   ['frontend-build', 'frontend', 'build'],
-  ['cliente-build', 'tela cliente', 'build'],
+  ['cliente-build', 'tela cliente', 'build', ['--', '--base=/athlete/']],
   ['frontend-lint', 'frontend', 'lint'],
   ['cliente-lint', 'tela cliente', 'lint'],
   ['public-assets', '.', 'check:public']
@@ -39,14 +39,14 @@ const summaryPath = path.join(reportDir, 'summary.json');
 const saveReport = () => fs.writeFileSync(summaryPath, JSON.stringify(report, null, 2) + '\n');
 saveReport();
 
-for (const [name, project, script] of steps) {
+for (const [name, project, script, args = []] of steps) {
   console.log(`Executando ${name}...`);
   const start = Date.now();
   const log = path.join(reportDir, `${name}.log`);
   const fd = fs.openSync(log, 'w');
   let result;
   try {
-    result = spawnSync(process.execPath, [npmCli, 'run', script, '--prefix', project], {
+    result = spawnSync(process.execPath, [npmCli, 'run', script, '--prefix', project, ...args], {
       cwd: root,
       env: {
         ...process.env,

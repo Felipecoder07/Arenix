@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { MasterFinanceiro } from '../src/screens/MasterFinanceiro';
 import { formatDate } from '../src/data/mock';
@@ -38,4 +38,33 @@ test('falha ao carregar política não apresenta prazo inventado', async () => {
   render(<MasterFinanceiro />);
   await waitFor(() => expect(screen.queryByText('Carregando faturas...')).not.toBeInTheDocument());
   expect(screen.getByText(/Prazo de bloqueio indisponível/)).toBeInTheDocument();
+});
+
+test('Financeiro mantém a tela utilizável e recupera faturas após erro HTTP 500', async () => {
+  let invoiceRequests = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    switch (String(input)) {
+      case '/api/saas/faturas':
+        invoiceRequests++;
+        if (invoiceRequests === 1) return { ok: false, status: 500, json: async () => ({ error: 'Erro interno' }) };
+        return { ok: true, json: async () => [
+          { id: 17, arena_nome: 'Arena recuperada', plano_nome: 'Pro', valor: 100, status: 'Pendente', data_vencimento: '2030-01-10' },
+        ] };
+      case '/api/saas/configuracoes':
+        return { ok: true, json: async () => ({ dias_tolerancia_bloqueio: 2, data_faturamento: '2030-01-10' }) };
+      case '/api/saas/metrics':
+        return { ok: true, json: async () => ({ totalReceitaSaaS: 100 }) };
+      default:
+        return { ok: true, json: async () => [] };
+    }
+  }));
+
+  render(<MasterFinanceiro />);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Não foi possível atualizar faturas.');
+  expect(screen.getByText('mais de 2 dias')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Tentar novamente' }));
+
+  expect(await screen.findByText('Arena recuperada')).toBeInTheDocument();
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(invoiceRequests).toBe(2);
 });

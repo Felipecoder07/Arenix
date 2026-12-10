@@ -136,7 +136,7 @@ function buildWhatsAppReservationMessage(
 
 function getSlugFromPath(): string {
   const path = window.location.pathname.replace(/^\/+/g, '');
-  const parts = path.split('/');
+  const parts = path.replace(/^athlete(?:\/|$)/, '').split('/');
   if (parts[0] === 'arena' && parts[1]) return parts[1];
   if (parts[0] && parts[0] !== 'index.html' && parts[0] !== 'favicon.ico' && parts[0].trim() !== '') {
     return parts[0].trim();

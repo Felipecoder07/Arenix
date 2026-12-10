@@ -2,10 +2,12 @@ const logger = require('../utils/safeLogger').forModule('authController');
 const bcrypt = require('bcrypt');
 const db = require('../config/database');
 const logAuditEvent = require('../utils/auditLogger');
+const { publicArenaSignup } = require('../config/publicArenaSignup');
 
 const { issueSession, logout: endSession } = require('../services/sessionService');
 const { passwordError, frontendUrl } = require('../utils/security');
 const { createChallenge, resetWithChallenge } = require('../services/recoveryService');
+const arenaInvitations = require('../services/arenaInvitationService');
 const login = async (req,res) => {
   try {
     await require('../config/securitySchema').ensureSecuritySchema(db);
@@ -56,6 +58,10 @@ const register = async (req, res) => {
   const { nome, email, senha, perfil, arena_nome, telefone, arena_cidade } = req.body;
   const ip = req.headers['x-forwarded-for'] || req.ip;
 
+  if (perfil === 'Administrador' && !publicArenaSignup().habilitado) {
+    return res.status(503).json({ error: 'O cadastro de novas arenas está temporariamente indisponível.' });
+  }
+
   if (!nome || !email || !senha || !perfil) {
     return res.status(400).json({ error: 'Todos os campos são obrigatórios.' });
   }
@@ -84,8 +90,15 @@ const forgotPassword=async(req,res)=>{
     await require('../config/securitySchema').ensureSecuritySchema(db);
     const email=typeof req.body.email==='string'?req.body.email.trim().toLowerCase():'';
     if(!email||email.length>254) return res.status(400).json({error:'E-mail invalido.'});
-    const user=await db.getAsync('SELECT id,email,perfil,activation_pending FROM Usuarios WHERE LOWER(email)=?',[email]);
-    if(user){
+    const user=await db.getAsync('SELECT id,email,perfil,tenant_id,activation_pending FROM Usuarios WHERE LOWER(email)=?',[email]);
+    if (user?.activation_pending && user.tenant_id && user.perfil !== 'SuperAdmin') {
+      try {
+        const tentativa = await arenaInvitations.prepararParaUsuario(user.id);
+        void arenaInvitations.enviar(tentativa).catch(() => logger.error('Falha de entrega de ativação.'));
+      } catch (error) {
+        if (error.status !== 409) throw error;
+      }
+    } else if (user) {
       const code=await createChallenge(user.id,user.activation_pending ? 'activation' : 'password');
       const link=frontendUrl()+'/redefinir-senha?token='+encodeURIComponent(code)+(user.perfil==='SuperAdmin'?'&master=1':'');
       void require('../services/emailService').sendEmail(user.email,'Recuperacao de senha','Acesse para redefinir sua senha: '+link).catch(() => logger.error('Falha de entrega de recuperação.'));

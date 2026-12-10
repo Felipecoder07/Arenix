@@ -1,12 +1,19 @@
 import type { SaaSPlan, SaaSInvoice } from '../types/api';
 import { MasterPageHeader as PageHeader } from '../components/MasterPageHeader';
 import { apiFetch as fetch } from '../utils/apiFetch';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Pencil, Wallet, Clock, CheckCircle, Download, Plus, TrendingUp } from 'lucide-react';
 import { Card, Badge, Button, Modal, Field, Input, ConfirmModal } from '../components/ui';
 import { exportMasterCsv } from '../utils/masterExport';
 import { MasterRevenueChart } from '../components/MasterRevenueChart';
+import { MasterInvoiceReconciliation } from '../components/MasterInvoiceReconciliation';
 import { formatBRL, formatDate } from '../data/mock';
+
+async function readFinanceData(path: string) {
+  const response = await fetch(`/api/saas/${path}`);
+  if (!response.ok) throw new Error(`Falha ao carregar ${path}`);
+  return response.json();
+}
 
 export function MasterFinanceiro() {
   const [billingPolicy, setBillingPolicy] = useState<{ days: number; today: string } | null>(null);
@@ -15,10 +22,12 @@ export function MasterFinanceiro() {
   const [faturas, setFaturas] = useState<SaaSInvoice[]>([]);
   const [filtroStatus, setFiltroStatus] = useState<string>('todas');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [payTarget, setPayTarget] = useState<SaaSInvoice | null>(null);
+  const [reconciliationTarget, setReconciliationTarget] = useState<SaaSInvoice | null>(null);
   const [metrics, setMetrics] = useState({
-    mrr: 0,
-    mrrVariacao: 0,
+    mrr: null as number | null,
+    mrrVariacao: null as number | null,
     faturamentoHistorico: [] as Array<{ month: string; total: number }>
   });
 
@@ -46,32 +55,30 @@ export function MasterFinanceiro() {
     return Number.parseFloat(clean) || 0;
   };
 
-  const loadData = async () => {
-    try {
-      const headers = {};
-      
-      const [faturasRes, metricsRes, planosRes, config] = await Promise.all([
-        fetch('/api/saas/faturas', { headers }).then(r => r.json()),
-        fetch('/api/saas/metrics', { headers }).then(r => r.json()),
-        fetch('/api/saas/planos', { headers }).then(r => r.json()),
-        fetch('/api/saas/configuracoes', { headers }).then(r => r.ok ? r.json() : null)
-      ]);
-      setBillingPolicy(config && Number.isInteger(config.dias_tolerancia_bloqueio) && config.data_faturamento
-        ? { days: config.dias_tolerancia_bloqueio, today: config.data_faturamento } : null);
-
-      setFaturas(faturasRes);
-      setPlanos(planosRes);
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    const [invoices, indicators, plans, billing] = await Promise.allSettled(
+      ['faturas', 'metrics', 'planos', 'configuracoes'].map(readFinanceData),
+    );
+    const missing: string[] = [];
+    if (invoices.status === 'fulfilled' && Array.isArray(invoices.value)) setFaturas(invoices.value);
+    else missing.push('faturas');
+    if (plans.status === 'fulfilled' && Array.isArray(plans.value)) setPlanos(plans.value);
+    else missing.push('planos');
+    if (indicators.status === 'fulfilled' && typeof indicators.value?.totalReceitaSaaS === 'number') {
+      const metricsRes = indicators.value;
       setMetrics({
-        mrr: metricsRes.totalReceitaSaaS || 0,
-        mrrVariacao: metricsRes.mrrVariacao || 0,
-        faturamentoHistorico: metricsRes.faturamentoHistorico || []
+        mrr: metricsRes.totalReceitaSaaS,
+        mrrVariacao: typeof metricsRes.mrrVariacao === 'number' ? metricsRes.mrrVariacao : null,
+        faturamentoHistorico: Array.isArray(metricsRes.faturamentoHistorico) ? metricsRes.faturamentoHistorico : [],
       });
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
+    } else missing.push('indicadores');
+    if (billing.status === 'fulfilled' && Number.isInteger(billing.value?.dias_tolerancia_bloqueio) && billing.value?.data_faturamento) {
+      setBillingPolicy({ days: billing.value.dias_tolerancia_bloqueio, today: billing.value.data_faturamento });
     }
-  };
+    setLoadError(missing.length ? `Não foi possível atualizar ${missing.join(', ')}.` : '');
+    setLoading(false);
+  }, []);
 
   const handleSavePlan = async () => {
     if (!editPlan) return;
@@ -105,7 +112,7 @@ export function MasterFinanceiro() {
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [loadData]);
 
   const handlePay = async (faturaId: number) => {
     try {
@@ -146,9 +153,12 @@ export function MasterFinanceiro() {
         actions={<><Button variant="ghost" onClick={() => exportMasterCsv('faturas.csv', [['Arena', 'Fatura', 'Vencimento', 'Valor', 'Status'], ...faturasFiltradas.map(f => [f.arena_nome, f.id, f.data_vencimento, f.valor, f.status])])}><Download size={13} /> Exportar</Button><Button variant="primary" onClick={() => document.getElementById('master-invoices')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}><Plus size={14} /> Ver faturas para pagamento</Button></>}
       />
 
+      {loadError && <div className="flex items-center gap-3 mb-3"><p role="alert" className="text-sm text-danger">{loadError}</p>
+        <Button variant="secondary" size="sm" disabled={loading} onClick={() => void loadData()}>Tentar novamente</Button></div>}
+
       {/* MRR + history */}
       <div className="master-finance-summary">
-        <section className="master-finance-mrr"><header><span>MRR DA PLATAFORMA</span><TrendingUp size={18} /></header><strong>{formatBRL(metrics.mrr)}</strong><p><span>{metrics.mrrVariacao >= 0 ? '↗' : '↘'} {metrics.mrrVariacao.toLocaleString('pt-BR')}%</span> vs. mês anterior</p><footer><span>Receita recorrente mensal</span><span>ARR · {formatBRL(metrics.mrr * 12)}</span></footer></section>
+        <section className="master-finance-mrr"><header><span>MRR DA PLATAFORMA</span><TrendingUp size={18} /></header><strong>{metrics.mrr === null ? '—' : formatBRL(metrics.mrr)}</strong><p>{metrics.mrrVariacao === null ? 'Comparativo mensal indisponível' : <><span>{metrics.mrrVariacao >= 0 ? '↗' : '↘'} {metrics.mrrVariacao.toLocaleString('pt-BR')}%</span> vs. mês anterior</>}</p><footer><span>Receita recorrente mensal</span>{metrics.mrr !== null && <span>ARR · {formatBRL(metrics.mrr * 12)}</span>}</footer></section>
         <Card className="master-finance-history master-soft">
           <div className="flex items-center justify-between mb-3">
             <div>
@@ -306,11 +316,14 @@ export function MasterFinanceiro() {
                       </td>
                       <td className="px-5 py-3"><Badge status={getStatusColor(f.status)}>{f.status}</Badge></td>
                       <td className="px-5 py-3 text-right">
-                        {f.status !== 'Paga' ? (
-                          <Button size="sm" variant="ghost" onClick={() => setPayTarget(f)}>Registrar pagamento</Button>
-                        ) : (
-                          <span className="text-success text-sm font-medium flex items-center justify-end gap-1"><CheckCircle size={13}/> Pago em {formatDate(f.data_pagamento)}</span>
-                        )}
+                        <div className="flex flex-wrap items-center justify-end gap-1">
+                          <Button size="sm" variant="ghost" aria-label={`Detalhes da fatura #${f.id}`} onClick={() => setReconciliationTarget(f)}>Detalhes</Button>
+                          {f.status !== 'Paga' ? (
+                            <Button size="sm" variant="ghost" onClick={() => setPayTarget(f)}>Registrar pagamento</Button>
+                          ) : (
+                            <span className="text-success text-sm font-medium flex items-center justify-end gap-1"><CheckCircle size={13}/> Pago em {formatDate(f.data_pagamento)}</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -376,6 +389,9 @@ export function MasterFinanceiro() {
           </div>
         )}
       </Modal>
+
+      {reconciliationTarget && <MasterInvoiceReconciliation key={reconciliationTarget.id} invoice={reconciliationTarget}
+        onClose={() => setReconciliationTarget(null)} onUpdated={() => void loadData()} />}
 
       {/* Manual payment confirm */}
       <ConfirmModal

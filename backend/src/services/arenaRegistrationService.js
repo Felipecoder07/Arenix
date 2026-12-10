@@ -1,9 +1,11 @@
 const db = require('../config/database');
-const { httpError, frontendUrl } = require('../utils/security');
+const { httpError } = require('../utils/security');
 const calendar = require('./saasCalendarService');
 const dates = require('../utils/dateUtils');
+const invitations = require('./arenaInvitationService');
+const { logArenaAuditEvent } = require('../utils/auditLogger');
 
-async function cadastrarArena({ nome, adminNome, email, senhaHash, telefone, endereco, planoId, diaVencimento, convite = false }) {
+async function cadastrarArena({ nome, adminNome, email, senhaHash, telefone, endereco, planoId, diaVencimento, convite = false, masterActor }) {
   if (typeof nome !== 'string' || !nome.trim() || typeof email !== 'string' ||
       email.trim().length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
     throw httpError(400, 'Informe nome e e-mail válidos.');
@@ -32,8 +34,8 @@ async function cadastrarArena({ nome, adminNome, email, senhaHash, telefone, end
     const tenantId = result.lastID;
     const user = await db.runAsync(`INSERT INTO Usuarios (nome,email,senha_hash,perfil,tenant_id,activation_pending)
       VALUES (?,?,?,'Administrador',?,?)`, [adminNome,email,senhaHash,tenantId,convite ? 1 : 0]);
-    let activation;
-    if (convite) activation = await require('./recoveryService').createChallenge(user.lastID, 'activation');
+    await invitations.registrarResponsavel(tenantId, user.lastID);
+    const tentativaConvite = convite ? await invitations.prepararParaUsuario(user.lastID) : null;
     if (status === 0) {
       const hoje = dates.getTodayString();
       await db.runAsync(`INSERT INTO FaturasSaaS
@@ -41,19 +43,11 @@ async function cadastrarArena({ nome, adminNome, email, senhaHash, telefone, end
         VALUES (?,?,?,'mensal',?,?,?,'Pendente')`, [tenantId,plano.id,plano.valor_mensal,
         `Assinatura Inicial Plano ${plano.nome}`,hoje,dates.calcularProximaDataVencimento(hoje,config.diaVencimento)]);
     }
-    return { tenantId, usuarioId: user.lastID, email, activation };
+    if (masterActor) {
+      await logArenaAuditEvent(tenantId, masterActor.id, 'SaaS: Arena Criada', 'Cadastro realizado pelo Master.', masterActor.ip);
+    }
+    return { tenantId, usuarioId: user.lastID, tentativaConvite };
   });
 }
 
-// SMTP is outside the transaction: a delivery failure must not undo a valid
-// registration or encourage duplicate registrations. Recovery issues a new link.
-async function enviarConvite(cadastro) {
-  try {
-    return Boolean(await require('./emailService').sendEmail(cadastro.email, 'Ative seu acesso',
-      'Defina sua senha (validade: 1 hora): ' + frontendUrl() + '/redefinir-senha?token=' + encodeURIComponent(cadastro.activation)));
-  } catch {
-    return false;
-  }
-}
-
-module.exports = { cadastrarArena, enviarConvite };
+module.exports = { cadastrarArena };

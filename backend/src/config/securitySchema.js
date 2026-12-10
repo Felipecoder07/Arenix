@@ -9,6 +9,27 @@ function ensureSecuritySchema(db = require('./database')) {
       `CREATE TABLE IF NOT EXISTS ExternalIdentities (provider TEXT NOT NULL, subject TEXT NOT NULL, usuario_id INTEGER NOT NULL, PRIMARY KEY(provider, subject))`,
       `CREATE TABLE IF NOT EXISTS ClientMemberships (usuario_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL, cliente_id INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(usuario_id, tenant_id), UNIQUE(tenant_id, cliente_id))`,
       `CREATE TABLE IF NOT EXISTS RecoveryChallenges (token_hash TEXT PRIMARY KEY, usuario_id INTEGER NOT NULL, purpose TEXT NOT NULL, expires INTEGER NOT NULL, attempts INTEGER DEFAULT 0, used INTEGER DEFAULT 0)`,
+      `CREATE TABLE IF NOT EXISTS ResponsaveisCadastroArena (
+        arena_id INTEGER PRIMARY KEY REFERENCES Arenas(id) ON DELETE CASCADE,
+        usuario_id INTEGER REFERENCES Usuarios(id) ON DELETE SET NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS ConvitesAtivacao (
+        arena_id INTEGER NOT NULL REFERENCES Arenas(id) ON DELETE CASCADE,
+        usuario_id INTEGER NOT NULL REFERENCES Usuarios(id) ON DELETE CASCADE,
+        tentativa_id TEXT,
+        ultimo_envio_em INTEGER,
+        resultado_envio TEXT CHECK (resultado_envio IN ('enviando','aceito','falhou','incerto')),
+        PRIMARY KEY (arena_id, usuario_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS ComunicadoTentativas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        comunicado_id INTEGER NOT NULL,
+        email TEXT NOT NULL,
+        em INTEGER NOT NULL,
+        estado TEXT NOT NULL CHECK (estado IN ('enviando','enviado','falhou','incerto')),
+        FOREIGN KEY (comunicado_id, email) REFERENCES ComunicadoEntregas(comunicado_id, email) ON DELETE CASCADE
+      )`,
+      `CREATE INDEX IF NOT EXISTS comunicado_tentativas_destinatario ON ComunicadoTentativas(comunicado_id, email, id)`,
       `CREATE TABLE IF NOT EXISTS BookingContacts (grupo_id TEXT PRIMARY KEY, tenant_id INTEGER NOT NULL, nome TEXT NOT NULL, telefone TEXT, email TEXT, cpf TEXT)`,
       `CREATE TABLE IF NOT EXISTS BookingCancellations (reserva_id INTEGER PRIMARY KEY, reason TEXT NOT NULL, created INTEGER NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS GuestAccess (token_hash TEXT PRIMARY KEY, tenant_id INTEGER NOT NULL, grupo_id TEXT NOT NULL, expires INTEGER NOT NULL)`,

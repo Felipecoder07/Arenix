@@ -6,13 +6,17 @@ function cookies(req) {
 }
 async function issueSession(user, req, res) {
   await ensureSecuritySchema(db);
-  const current = await db.getAsync('SELECT id, ativo, activation_pending, senha_hash, perfil, two_factor_secret, tenant_id FROM Usuarios WHERE id = ?', [user.id]);
-  if (!current || current.ativo !== 1 || current.activation_pending) throw httpError(401, 'Conta indisponível.');
-  if (user.senha_hash && (user.senha_hash !== current.senha_hash || user.perfil !== current.perfil || user.two_factor_secret !== current.two_factor_secret)) throw httpError(401, 'Credenciais alteradas. Faça login novamente.');
   const token = secret(), csrf = secret();
-  const maxAge = (current.perfil === 'Cliente' ? 7 * 24 : 8) * 3600000;
-  await db.runAsync('INSERT INTO AuthSessions(token_hash,csrf_hash,usuario_id,tenant_id,password_hash,perfil,expires,created) VALUES(?,?,?,?,?,?,?,?)',
-    [hash(token), hash(csrf), current.id, current.tenant_id, hash(current.senha_hash), current.perfil, Date.now() + maxAge, Date.now()]);
+  const maxAge = await db.transaction(async () => {
+    const current = await db.getAsync('SELECT id, ativo, activation_pending, senha_hash, perfil, two_factor_secret, tenant_id FROM Usuarios WHERE id = ?', [user.id]);
+    if (!current || current.ativo !== 1 || current.activation_pending) throw httpError(401, 'Conta indisponível.');
+    if (user.senha_hash && (user.senha_hash !== current.senha_hash || user.perfil !== current.perfil || user.two_factor_secret !== current.two_factor_secret)) throw httpError(401, 'Credenciais alteradas. Faça login novamente.');
+    const lifetime = (current.perfil === 'Cliente' ? 7 * 24 : 8) * 3600000;
+    const now = Date.now();
+    await db.runAsync('INSERT INTO AuthSessions(token_hash,csrf_hash,usuario_id,tenant_id,password_hash,perfil,expires,created) VALUES(?,?,?,?,?,?,?,?)',
+      [hash(token), hash(csrf), current.id, current.tenant_id, hash(current.senha_hash), current.perfil, now + lifetime, now]);
+    return lifetime;
+  });
   res.set('Cache-Control', 'no-store');
   res.cookie('cm_session', token, { httpOnly: true, secure: production(), sameSite: 'lax', path: '/', maxAge });
   res.cookie('cm_csrf', csrf, { secure: production(), sameSite: 'lax', path: '/', maxAge });
@@ -22,16 +26,19 @@ async function authenticate(req) {
   const cookie = cookies(req);
   const token = cookie.cm_session;
   if (!token) throw httpError(401, 'Sessão não fornecida. Faça login novamente.');
-  const session = await db.getAsync('SELECT token_hash, csrf_hash, usuario_id, tenant_id, password_hash, perfil, expires, revoked FROM AuthSessions WHERE token_hash = ? AND revoked = 0 AND expires > ?', [hash(token), Date.now()]);
-  if (!session) throw httpError(401, 'Sessão expirada ou revogada.');
-  const user = await db.getAsync('SELECT id,nome,email,perfil,tenant_id,ativo,activation_pending,senha_hash FROM Usuarios WHERE id = ?', [session.usuario_id]);
-  if (!user || user.ativo !== 1 || user.activation_pending || hash(user.senha_hash) !== session.password_hash || user.perfil !== session.perfil || user.tenant_id !== session.tenant_id) throw httpError(401, 'Sessão revogada. Faça login novamente.');
+  const result = await db.getAsync(`
+    SELECT s.token_hash, s.csrf_hash, s.usuario_id, s.tenant_id, s.password_hash, s.perfil, s.expires, s.revoked,
+      u.id, u.nome, u.email, u.perfil AS usuario_perfil, u.tenant_id AS usuario_tenant_id, u.ativo, u.activation_pending, u.senha_hash
+    FROM AuthSessions s LEFT JOIN Usuarios u ON u.id = s.usuario_id
+    WHERE s.token_hash = ? AND s.revoked = 0 AND s.expires > ?`, [hash(token), Date.now()]);
+  if (!result) throw httpError(401, 'Sessão expirada ou revogada.');
+  const { id, nome, email, usuario_perfil: perfil, usuario_tenant_id: tenant_id, ativo, activation_pending, senha_hash, ...session } = result;
+  if (id === null || ativo !== 1 || activation_pending || hash(senha_hash) !== session.password_hash || perfil !== session.perfil || tenant_id !== session.tenant_id) throw httpError(401, 'Sessão revogada. Faça login novamente.');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
     if (hash(req.headers['x-csrf-token'] || '') !== session.csrf_hash) throw httpError(403, 'Verificação de segurança inválida. Atualize a página.');
   }
-  delete user.senha_hash;
   req.authSession = session;
-  return user;
+  return { id, nome, email, perfil, tenant_id, ativo, activation_pending };
 }
 async function revokeUser(id) {
   await ensureSecuritySchema(db);

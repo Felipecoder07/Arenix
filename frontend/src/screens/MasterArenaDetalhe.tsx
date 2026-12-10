@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import type { ArenaDetails, ArenaStaff, ArenaLog, SaaSPlan, SaaSInvoice } from '../types/api';
+import type { ArenaDetails, ArenaInvitation, ArenaStaff, ArenaLog, SaaSPlan, SaaSInvoice } from '../types/api';
 import { MasterPageHeader as PageHeader } from '../components/MasterPageHeader';
 import { apiFetch as fetch } from '../utils/apiFetch';
 import { useState, useEffect } from 'react';
@@ -17,6 +17,64 @@ const TABS: { id: Tab; label: string; icon: typeof FileText }[] = [
   { id: 'usuarios', label: 'Usuários da arena', icon: Users },
   { id: 'logs', label: 'Logs de auditoria', icon: History },
 ];
+
+const activationLabels = {
+  pendente: 'Ativação pendente', ativado: 'Conta ativada', desconhecido: 'Responsável não identificado',
+};
+const invitationLabels = {
+  enviando: 'Envio em andamento', aceito: 'Aceito pelo serviço de e-mail',
+  falhou: 'Falha no envio', incerto: 'Envio sem confirmação',
+};
+const blockReasons = {
+  manual: 'Bloqueio manual', inadimplencia: 'Inadimplência', estorno: 'Estorno',
+  cadastro: 'Ativação da assinatura', desconhecido: 'Motivo não registrado',
+};
+
+function ArenaInviteCard({ arenaId, invitation, onUpdate }: Readonly<{
+  arenaId: number;
+  invitation: ArenaInvitation;
+  onUpdate: (invitation: ArenaInvitation) => void;
+}>) {
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+
+  async function resend() {
+    if (sending || !invitation.pode_reenviar) return;
+    setSending(true);
+    setError('');
+    try {
+      const response = await fetch(`/api/saas/arenas/${arenaId}/convite/reenvio`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (data.ativacao_responsavel) onUpdate(data.ativacao_responsavel);
+      if (!response.ok) setError(data.error || 'Não foi possível reenviar o convite.');
+    } catch {
+      setError('Não foi possível confirmar o envio. Consulte o estado do convite antes de tentar novamente.');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  return (
+    <Card className="p-5 mb-4 max-w-2xl">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="font-semibold text-sm">Ativação do responsável</h3>
+          <div className="mt-2" aria-live="polite">
+            <Badge status={invitation.status === 'ativado' ? 'success' : 'neutral'}>{activationLabels[invitation.status]}</Badge>
+            {invitation.ultimo_envio_em !== null && (
+              <p className="mt-2 text-sm text-muted">Última tentativa em {formatDateTime(new Date(invitation.ultimo_envio_em).toISOString())}</p>
+            )}
+            {invitation.resultado_envio && <p className="text-sm text-muted">{invitationLabels[invitation.resultado_envio]}</p>}
+          </div>
+        </div>
+        {invitation.pode_reenviar && (
+          <Button variant="secondary" disabled={sending} onClick={() => void resend()}>{sending ? 'Enviando…' : 'Reenviar convite'}</Button>
+        )}
+      </div>
+      {error && <p role="alert" className="mt-2 text-sm text-danger">{error}</p>}
+    </Card>
+  );
+}
 
 interface ArenaTabDadosProps {
   arena: ArenaDetails;
@@ -153,7 +211,7 @@ const ArenaTabUsuarios: React.FC<ArenaTabUsuariosProps> = ({ usuarios }) => {
               <th className="px-5 py-3 font-medium">E-mail</th>
               <th className="px-5 py-3 font-medium">Perfil</th>
               <th className="px-5 py-3 font-medium">Status</th>
-              <th className="px-5 py-3 font-medium">Último acesso</th>
+              <th className="px-5 py-3 font-medium">Último login</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border-passive">
@@ -163,7 +221,7 @@ const ArenaTabUsuarios: React.FC<ArenaTabUsuariosProps> = ({ usuarios }) => {
                 <td className="px-5 py-3 text-muted">{u.email}</td>
                 <td className="px-5 py-3"><span className="capitalize">{u.role}</span></td>
                 <td className="px-5 py-3"><Badge status={u.status}>{u.status === 'ativa' ? 'Ativo' : 'Bloqueado'}</Badge></td>
-                <td className="px-5 py-3 text-muted">{relativeTime(u.lastAccess)}</td>
+                <td className="px-5 py-3 text-muted">{u.lastAccess ? relativeTime(u.lastAccess) : 'Sem registro'}</td>
               </tr>
             ))}
           </tbody>
@@ -424,6 +482,24 @@ export function MasterArenaDetalhe({ onNavigate }: Readonly<Props>) {
         </div>
       </div>
 
+      {arena.bloqueio && (
+        <Card className="p-5 mb-4 max-w-2xl">
+          <h3 className="font-semibold text-sm">Motivo do bloqueio</h3>
+          <p className="mt-1 text-sm">{blockReasons[arena.bloqueio.motivo]}</p>
+          <p className="mt-1 text-xs text-muted">
+            {arena.bloqueio.registrado_em ? formatDateTime(arena.bloqueio.registrado_em) : 'Horário não registrado'}
+            {' · '}{arena.bloqueio.responsavel || 'Responsável não registrado'}
+          </p>
+          {arena.bloqueio.faturas.length > 0 && (
+            <ul className="mt-3 text-sm space-y-1">
+              {arena.bloqueio.faturas.map(fatura => (
+                <li key={fatura.id}>Fatura #{fatura.id} · {formatBRL(fatura.valor)} · {fatura.status} · vence em {formatDate(fatura.data_vencimento)}</li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      )}
+
       {/* Tabs */}
       <div className="flex gap-1 mb-4 border-b border-border-passive overflow-x-auto">
         {TABS.map((t) => {
@@ -440,6 +516,11 @@ export function MasterArenaDetalhe({ onNavigate }: Readonly<Props>) {
       </div>
 
       {/* Tab content */}
+      {tab === 'dados' && arena.ativacao_responsavel && (
+        <ArenaInviteCard key={arena.id} arenaId={arena.id} invitation={arena.ativacao_responsavel}
+          onUpdate={(invitation) => setArena((current) => current?.id === arena.id
+            ? { ...current, ativacao_responsavel: invitation } : current)} />
+      )}
       {tab === 'dados' && (
         <ArenaTabDados
           arena={arena}

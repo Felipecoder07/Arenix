@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import type { SaaSArena, Announcement } from '../types/api';
 import { MasterPageHeader as PageHeader } from '../components/MasterPageHeader';
+import { MasterAnnouncementDeliveries } from '../components/MasterAnnouncementDeliveries';
 import { apiFetch as fetch } from '../utils/apiFetch';
 import { useState, useEffect } from 'react';
 import { Send, Megaphone, Trash2, Calendar, Bell, Mail, History } from 'lucide-react';
@@ -30,6 +31,9 @@ export function MasterComunicacao() {
 
   // Remoção
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [history, setHistory] = useState<Announcement[] | null>(null);
+  const [historyError, setHistoryError] = useState('');
+  const [deliveryAnnouncement, setDeliveryAnnouncement] = useState<Announcement | null>(null);
   const [removeBanner, setRemoveBanner] = useState<number | null>(null);
 
   const fetchDados = useCallback(async () => {
@@ -57,6 +61,20 @@ export function MasterComunicacao() {
   useEffect(() => {
     fetchDados();
   }, [fetchDados]);
+
+  async function loadHistory() {
+    setHistoryOpen(true);
+    setHistory(null);
+    setHistoryError('');
+    try {
+      const response = await fetch('/api/saas/comunicados?historico=1');
+      const data = await response.json();
+      if (!response.ok || !Array.isArray(data)) throw new Error('Histórico indisponível.');
+      setHistory(data);
+    } catch {
+      setHistoryError('Não foi possível carregar o histórico de comunicados.');
+    }
+  }
 
   const handleSendIndividual = async () => {
     if (!message.trim() || !targetArena || sending) return;
@@ -163,7 +181,7 @@ export function MasterComunicacao() {
 
   return (
     <div className="master-reference-page master-communication-page">
-      <PageHeader title="Comunicação" description="Envie alertas, e-mails e comunicados para toda a rede" context={false} actions={<Button variant="ghost" onClick={() => setHistoryOpen(true)}><History size={14} /> Histórico de envios</Button>} />
+      <PageHeader title="Comunicação" description="Envie alertas, e-mails e comunicados para toda a rede" context={false} actions={<Button variant="ghost" onClick={() => void loadHistory()}><History size={14} /> Histórico de envios</Button>} />
       <div className="master-composers">
         <section className="master-composer master-dark">
           <header><span className="master-composer-icon"><Send size={16} /></span><div><h3>Enviar para uma arena</h3><p>Alerta interno ou e-mail direcionado</p></div><small>DIRECIONADO</small></header>
@@ -187,8 +205,22 @@ export function MasterComunicacao() {
         {banners.length === 0 ? <EmptyState message="Nenhum banner ativo no momento." /> : <ul>{banners.map(b => <li key={b.id}><span className={'master-announcement-icon ' + (b.channel === 'email' ? 'is-email' : '')}>{b.channel === 'email' ? <Mail size={16} /> : <Bell size={16} />}</span><div className="master-announcement-body"><p>{b.message}</p><div><span>{b.audienceLabel}</span><span>{b.channel === 'email' ? 'E-mail' : 'Alerta'}</span>{b.scheduledAt && <span>Envio: {formatDateTime(b.scheduledAt)}</span>}{!!b.failedDeliveries && <span>{b.failedDeliveries} envio(s) falharam</span>}{!!b.uncertainDeliveries && <span>{b.uncertainDeliveries} envio(s) sem confirmação</span>}{b.expiresAt && <span>Expira em {formatDate(b.expiresAt)}</span>}</div></div><Badge status="ativo">{b.expiresAt && new Date(b.expiresAt).getTime() <= Date.now() ? 'Expirado' : b.state === 'agendado' ? 'Agendado' : b.channel === 'email' ? 'Envio processado ou em fila' : 'Publicado'}</Badge><button className="master-announcement-remove" onClick={() => setRemoveBanner(b.id)} aria-label={'Remover comunicado: ' + b.message}><Trash2 size={14} /></button></li>)}</ul>}
       </Card>
       <Modal open={historyOpen} onClose={() => setHistoryOpen(false)} title="Histórico de envios" description="Comunicados disponíveis no sistema">
-        {banners.length === 0 ? <EmptyState message="Nenhum comunicado disponível." /> : <ul className="space-y-4">{banners.map(b => <li key={b.id}><p>{b.message}</p><small>{b.audienceLabel} · {formatDate(b.createdAt)} · {b.channel === 'email' ? 'E-mail' : 'Alerta'}</small></li>)}</ul>}
+        {historyError && <div><p role="alert" className="text-sm text-danger">{historyError}</p><Button onClick={() => void loadHistory()}>Tentar novamente</Button></div>}
+        {!history && !historyError && <p role="status">Carregando histórico…</p>}
+        {history?.length === 0 && <EmptyState message="Nenhum comunicado disponível." />}
+        {!!history?.length && <ul className="space-y-4">{history.map(b => (
+          <li key={b.id} className="flex flex-wrap justify-between items-center gap-2">
+            <div><p>{b.message}</p><small>{b.audienceLabel} · {formatDate(b.createdAt)} · {b.channel === 'email' ? 'E-mail' : 'Alerta'}
+              {b.ativo === 0 ? ' · Cancelado' : b.expiresAt && Date.parse(b.expiresAt) <= Date.now() ? ' · Expirado' : ''}</small></div>
+            {b.channel === 'email' && <Button variant="secondary" size="sm" onClick={() => {
+              setHistoryOpen(false);
+              setDeliveryAnnouncement(b);
+            }}>Ver entregas</Button>}
+          </li>
+        ))}</ul>}
       </Modal>
+      {deliveryAnnouncement && <MasterAnnouncementDeliveries announcement={deliveryAnnouncement}
+        onClose={() => { setDeliveryAnnouncement(null); setHistoryOpen(true); }} />}
 
       <ConfirmModal open={!!removeBanner} onClose={() => setRemoveBanner(null)} onConfirm={handleRemoveBanner}
         title="Remover banner" destructive confirmLabel="Remover agora"

@@ -1,6 +1,8 @@
 const db = require('../config/database');
 const { getTodayString } = require('../utils/dateUtils');
 const { httpError, cents } = require('../utils/security');
+const { faturasQueSustentamBloqueio } = require('./saasDelinquencyService');
+const { logArenaAuditEvent } = require('../utils/auditLogger');
 
 // Called inside the same transaction that records payment.
 async function aplicarPagamento(fatura) {
@@ -18,18 +20,17 @@ async function aplicarPagamento(fatura) {
     [fatura.plano_id, fatura.ciclo || 'mensal', dia, arena.id]);
     planoAtualizado = true;
   }
-  const pendencia = await db.getAsync(`SELECT id FROM FaturasSaaS WHERE tenant_id = ?
-    AND status IN ('Pendente', 'Atrasada')
-    AND (data_vencimento < ? OR status = 'Atrasada') LIMIT 1`, [arena.id, getTodayString()]);
-  const desbloquear = arena.status === 0 && !pendencia &&
-    ['inadimplencia', 'cadastro', 'estorno'].includes(arena.motivo_bloqueio);
+  const desbloquear = arena.status === 0 && ['inadimplencia', 'cadastro', 'estorno'].includes(arena.motivo_bloqueio) &&
+    !(await faturasQueSustentamBloqueio(arena.id, arena.motivo_bloqueio)).length;
   if (desbloquear) {
     await db.runAsync('UPDATE Arenas SET status = 1, motivo_bloqueio = NULL WHERE id = ?', [arena.id]);
+    await db.runAsync('INSERT INTO LogsAuditoria (tenant_id, evento, detalhes) VALUES (?, ?, ?)',
+      [arena.id, 'SaaS: Arena Liberada Após Pagamento', `Fatura #${fatura.id}. Motivo anterior: ${arena.motivo_bloqueio}.`]);
   }
   return { arena_desbloqueada: desbloquear, plano_atualizado: planoAtualizado };
 }
 
-async function registrarPagamentoManual(id, usuarioId) {
+async function registrarPagamentoManual(id, usuarioId, ip) {
   return db.transaction(async () => {
     const fatura = await db.getAsync('SELECT * FROM FaturasSaaS WHERE id = ?', [id]);
     if (!fatura) throw httpError(404, 'Fatura não encontrada.');
@@ -37,7 +38,9 @@ async function registrarPagamentoManual(id, usuarioId) {
     if (!['Pendente', 'Atrasada'].includes(fatura.status)) throw httpError(409, 'Fatura indisponível para pagamento.');
     await db.runAsync(`UPDATE FaturasSaaS SET status = 'Paga', data_pagamento = ?,
       registrado_por = ?, metodo_pagamento = 'Manual' WHERE id = ?`, [getTodayString(), usuarioId, id]);
-    return aplicarPagamento(fatura);
+    const resultado = await aplicarPagamento(fatura);
+    await logArenaAuditEvent(fatura.tenant_id, usuarioId, 'SaaS: Fatura Paga', `Fatura #${fatura.id} marcada como paga manualmente.`, ip);
+    return resultado;
   });
 }
 
@@ -59,8 +62,12 @@ async function registrarEstorno(gatewayRef, payment) {
     if (String(fatura.gateway_estornado_ref) === String(gatewayRef)) return;
     await db.runAsync("UPDATE FaturasSaaS SET status = 'Atrasada', data_pagamento = NULL, gateway_estornado_ref = ? WHERE id = ?", [String(gatewayRef), fatura.id]);
     // Preserve a manual/unknown block and never resurrect a deleted arena.
-    await db.runAsync(`UPDATE Arenas SET status = 0, motivo_bloqueio = 'estorno'
+    const bloqueio = await db.runAsync(`UPDATE Arenas SET status = 0, motivo_bloqueio = 'estorno'
       WHERE id = ? AND (status = 1 OR (status = 0 AND motivo_bloqueio IN ('cadastro', 'inadimplencia', 'estorno')))`, [fatura.tenant_id]);
+    if (bloqueio.changes) {
+      await db.runAsync('INSERT INTO LogsAuditoria (tenant_id, evento, detalhes) VALUES (?, ?, ?)',
+        [fatura.tenant_id, 'SaaS: Bloqueio por Estorno', `Fatura #${fatura.id}.`]);
+    }
   });
 }
 

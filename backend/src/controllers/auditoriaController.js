@@ -2,6 +2,12 @@ const logger = require('../utils/safeLogger').forModule('auditoriaController');
 const db = require('../config/database');
 const logAuditEvent = require('../utils/auditLogger');
 
+const tenantActorName = "CASE WHEN u.perfil = 'SuperAdmin' THEN NULL ELSE u.nome END";
+const tenantActorIp = "CASE WHEN u.perfil = 'SuperAdmin' THEN NULL ELSE l.ip END";
+const tenantLogFields = `l.id, l.tenant_id,
+  CASE WHEN u.perfil = 'SuperAdmin' THEN NULL ELSE l.usuario_id END AS usuario_id,
+  l.evento, l.detalhes, ${tenantActorIp} AS ip, l.criado_em, ${tenantActorName} AS usuario_nome`;
+
 const EVENTO_FILTERS = {
   'Login': "l.evento IN ('Login bem-sucedido', 'Tentativa de login falha')",
   'Logout': "l.evento = 'Logout'",
@@ -25,7 +31,7 @@ function buildAuditQuery(tenant_id, { data_inicio, data_fim, busca, evento }) {
   let baseQuery = `
     FROM LogsAuditoria l
     LEFT JOIN Usuarios u ON l.usuario_id = u.id
-    WHERE l.tenant_id = ?
+    WHERE l.tenant_id = ? AND l.evento != 'SaaS: Inspeção de Arena'
   `;
   const params = [tenant_id];
 
@@ -47,7 +53,8 @@ function buildAuditQuery(tenant_id, { data_inicio, data_fim, busca, evento }) {
     }
   }
   if (busca) {
-    baseQuery += ` AND (u.nome LIKE ? OR l.detalhes LIKE ? OR l.evento LIKE ? OR l.ip LIKE ? OR (u.nome IS NULL AND ? = 'sistema'))`;
+    baseQuery += ` AND ((${tenantActorName}) LIKE ? OR l.detalhes LIKE ? OR l.evento LIKE ?
+      OR (${tenantActorIp}) LIKE ? OR ((${tenantActorName}) IS NULL AND ? = 'sistema'))`;
     params.push(`%${busca}%`, `%${busca}%`, `%${busca}%`, `%${busca}%`, busca.toLowerCase().trim());
   }
 
@@ -55,26 +62,16 @@ function buildAuditQuery(tenant_id, { data_inicio, data_fim, busca, evento }) {
 }
 
 async function fetchAuditStats(tenant_id, data_inicio, data_fim, totalRegistros) {
-  let statsDateFilter = '';
-  const statsParams = [tenant_id];
-  if (data_inicio) {
-    statsDateFilter += ` AND DATE(criado_em) >= ?`;
-    statsParams.push(data_inicio);
-  }
-  if (data_fim) {
-    statsDateFilter += ` AND DATE(criado_em) <= ?`;
-    statsParams.push(data_fim);
-  }
+  const { baseQuery, params } = buildAuditQuery(tenant_id, { data_inicio, data_fim });
 
   const stats = await db.getAsync(`
     SELECT 
       COUNT(*) as total,
-      SUM(CASE WHEN evento IN ('Login bem-sucedido', 'Logout', 'Tentativa de login falha') THEN 1 ELSE 0 END) as acessos,
-      SUM(CASE WHEN evento IN ('Pagamento Registrado', 'Desconto Aplicado', 'Estorno Realizado') THEN 1 ELSE 0 END) as financeiro,
-      SUM(CASE WHEN evento LIKE '%Usuário%' OR evento LIKE '%Cliente%' OR evento LIKE '%Quadra%' OR evento LIKE '%bloqueio%' OR evento LIKE '%Cancelamento%' THEN 1 ELSE 0 END) as cadastrais
-    FROM LogsAuditoria
-    WHERE tenant_id = ? ${statsDateFilter}
-  `, statsParams);
+      SUM(CASE WHEN l.evento IN ('Login bem-sucedido', 'Logout', 'Tentativa de login falha') THEN 1 ELSE 0 END) as acessos,
+      SUM(CASE WHEN l.evento IN ('Pagamento Registrado', 'Desconto Aplicado', 'Estorno Realizado') THEN 1 ELSE 0 END) as financeiro,
+      SUM(CASE WHEN l.evento LIKE '%Usuário%' OR l.evento LIKE '%Cliente%' OR l.evento LIKE '%Quadra%' OR l.evento LIKE '%bloqueio%' OR l.evento LIKE '%Cancelamento%' THEN 1 ELSE 0 END) as cadastrais
+    ${baseQuery}
+  `, params);
 
   return {
     total: stats?.total || totalRegistros,
@@ -93,7 +90,7 @@ const listarLogs = async (req, res) => {
 
     if (exportar === 'true') {
       logAuditEvent(req.user.id, 'Exportação de Relatório', `Exportou relatório de auditoria (CSV) [Filtro: ${data_inicio || 'Início'} até ${data_fim || 'Hoje'}]`, req.ip);
-      const dataQuery = `SELECT l.*, u.nome as usuario_nome ${baseQuery} ORDER BY l.criado_em DESC LIMIT 10000`;
+      const dataQuery = `SELECT ${tenantLogFields} ${baseQuery} ORDER BY l.criado_em DESC LIMIT 10000`;
       const logs = await db.allAsync(dataQuery, params);
       return res.json(logs);
     }
@@ -105,7 +102,7 @@ const listarLogs = async (req, res) => {
     const totalRegistros = countResult.total || 0;
     const totalPaginas = Math.ceil(totalRegistros / limit);
 
-    const dataQuery = `SELECT l.*, u.nome as usuario_nome ${baseQuery} ORDER BY l.criado_em DESC LIMIT ? OFFSET ?`;
+    const dataQuery = `SELECT ${tenantLogFields} ${baseQuery} ORDER BY l.criado_em DESC LIMIT ? OFFSET ?`;
     const logs = await db.allAsync(dataQuery, [...params, limit, offset]);
 
     const estatisticas = await fetchAuditStats(tenant_id, data_inicio, data_fim, totalRegistros);

@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { enterpriseContactUrl } from '../../utils/commercialContact';
+import { privacyPolicyUrl, termsOfUseUrl } from '../../utils/publicLegalLinks';
 import '../../assets/css/landing-balls.css';
 
 // Ícones inline
@@ -614,12 +615,11 @@ export function LandingPage() {
             </div>
 
             {/* Links 3 - Legal */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {(termsOfUseUrl || privacyPolicyUrl) && <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <span style={{ fontSize: 13, color: '#F2F6F0', fontWeight: 700, fontFamily: 'Inter, sans-serif' }}>Legal</span>
-              {['Termos de Uso', 'Política de Privacidade', 'LGPD'].map((l) => (
-                <span key={l} style={{ fontSize: 13, color: '#6A7D72', cursor: 'pointer', fontFamily: 'Inter, sans-serif' }}>{l}</span>
-              ))}
-            </div>
+              {termsOfUseUrl && <a href={termsOfUseUrl} style={{ fontSize: 13, color: '#6A7D72', fontFamily: 'Inter, sans-serif' }}>Termos de Uso</a>}
+              {privacyPolicyUrl && <a href={privacyPolicyUrl} style={{ fontSize: 13, color: '#6A7D72', fontFamily: 'Inter, sans-serif' }}>Política de Privacidade</a>}
+            </div>}
           </div>
 
           <div style={{ width: '100%', display: 'flex', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingTop: 24, borderTop: '1px solid #111D16' }}>

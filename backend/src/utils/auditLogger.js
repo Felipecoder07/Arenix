@@ -25,3 +25,7 @@ const logAuditEvent = (usuario_id, evento, detalhes, ip) => {
 };
 
 module.exports = logAuditEvent;
+module.exports.logArenaAuditEvent = (tenantId, usuarioId, evento, detalhes, ip = null) => db.runAsync(
+  'INSERT INTO LogsAuditoria (tenant_id, usuario_id, evento, detalhes, ip) VALUES (?, ?, ?, ?, ?)',
+  [tenantId, usuarioId, evento, detalhes, ip]
+);

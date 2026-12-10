@@ -18,7 +18,7 @@ const { decrypt, simulationAllowed, cents, httpError } = require('../utils/secur
 
 const crypto = require("node:crypto");
 const db = require('../config/database');
-const logAuditEvent = require('../utils/auditLogger');
+const { logArenaAuditEvent } = require('../utils/auditLogger');
 const { gerarPixEMV } = require('../utils/pixPayload');
 const { sendEmail } = require('./emailService');
 
@@ -119,17 +119,18 @@ const gerarPixFaturaSaaS = async (faturaId) => {
     const gatewayRef = fatura.gateway_ref || `SIM_SAAS_FATURA_${fatura.id}_${Date.now()}`;
     const qrCodeUrl = await require('qrcode').toDataURL(copiaCola);
 
-    await db.runAsync(`
-      UPDATE FaturasSaaS
-      SET gateway_ref     = ?,
-          copia_cola      = ?,
-          qr_expira_em    = ?,
-          metodo_pagamento = 'Pix Online'
-      WHERE id = ?
-    `, [gatewayRef, copiaCola, expiraEmISO, faturaId]);
-
-    logAuditEvent(0, 'SaaS Billing: Pix Gerado (Dev/EMV)',
-      `Pix de R$${valorReais.toFixed(2)} gerado para Fatura #${faturaId} (Arena: ${fatura.arena_nome})`, '127.0.0.1');
+    await db.transaction(async () => {
+      await db.runAsync(`
+        UPDATE FaturasSaaS
+        SET gateway_ref     = ?,
+            copia_cola      = ?,
+            qr_expira_em    = ?,
+            metodo_pagamento = 'Pix Online'
+        WHERE id = ?
+      `, [gatewayRef, copiaCola, expiraEmISO, fatura.id]);
+      await logArenaAuditEvent(fatura.tenant_id, null, 'SaaS Billing: Pix Gerado (Dev/EMV)',
+        `Pix simulado gerado para a fatura #${fatura.id}.`);
+    });
 
     return {
       qr_code: qrCodeUrl,
@@ -201,11 +202,8 @@ const liquidarFaturaSaaS = async (gatewayRef, payment) => db.transaction(async (
 
   const { arena_desbloqueada: arenaDesbloqueada, plano_atualizado: planoAtualizado } =
     await require('./saasSettlementService').aplicarPagamento(fatura);
-  const novoCiclo = fatura.ciclo || 'mensal';
-
-  logAuditEvent(0, 'SaaS Billing: Fatura Liquidada',
-    `Fatura #${fatura.id} paga via Pix Online (ref: ${gatewayRef}). Arena ${arenaDesbloqueada ? 'REATIVADA' : 'já ativa'}.${planoAtualizado ? ` Plano atualizado para ID ${fatura.plano_id} (${novoCiclo}).` : ''}`,
-    '127.0.0.1');
+  await logArenaAuditEvent(fatura.tenant_id, null, 'SaaS Billing: Fatura Liquidada',
+    `Fatura #${fatura.id} paga via Pix.${arenaDesbloqueada ? ' Arena reativada.' : ''}${planoAtualizado ? ' Plano atualizado.' : ''}`);
 
   return {
     sucesso: true,
@@ -293,7 +291,7 @@ const gerarHtmlAvisoVencimento = (fatura) => {
 const enviarAvisosVencimento = async () => {
   try {
     const faturasProximas = await db.allAsync(`
-      SELECT f.id, f.valor, f.data_vencimento, a.nome as arena_nome,
+      SELECT f.id, f.tenant_id, f.valor, f.data_vencimento, a.nome as arena_nome,
              COALESCE(a.email, (SELECT email FROM Usuarios WHERE tenant_id = a.id AND perfil = 'Administrador' AND ativo = 1 LIMIT 1)) as arena_email
       FROM FaturasSaaS f
       JOIN Arenas a ON f.tenant_id = a.id
@@ -310,21 +308,21 @@ const enviarAvisosVencimento = async () => {
         `para '${fatura.arena_nome}' vence em ${fatura.data_vencimento}. E-mail: ${fatura.arena_email || 'Nenhum'}`
       );
 
+      let enviado = false;
       if (fatura.arena_email) {
         const assunto = `⚠️ Aviso de Vencimento: Fatura #${fatura.id} vence em ${formatarDataBR(fatura.data_vencimento)} — Arenix`;
         const html = gerarHtmlAvisoVencimento(fatura);
-        const enviado = await sendEmail(fatura.arena_email, assunto, html);
+        enviado = await sendEmail(fatura.arena_email, assunto, html);
         if (enviado) {
           enviadosCount++;
         }
       }
 
-      logAuditEvent(
-        0,
+      await logArenaAuditEvent(
+        fatura.tenant_id, null,
         'SaaS Billing: Aviso de Vencimento',
-        `Aviso enviado para Arena '${fatura.arena_nome}' (E-mail: ${fatura.arena_email || 'Não informado'}) — Fatura #${fatura.id} vence em ${fatura.data_vencimento}`,
-        '127.0.0.1'
-      );
+        `Fatura #${fatura.id} vence em ${fatura.data_vencimento}. ${enviado ? 'Aviso aceito para envio.' : 'Envio sem confirmação.'}`
+      ).catch(err => logger.error('Falha ao registrar o aviso de vencimento.', err));
     }
 
     return { avisadas: faturasProximas.length, enviados: enviadosCount };

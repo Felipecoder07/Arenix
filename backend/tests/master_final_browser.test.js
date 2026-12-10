@@ -9,6 +9,8 @@ const fixture = require('./helpers/securityFixture.cjs');
 const { db } = fixture;
 vi.spyOn(require('../src/services/emailService'),'sendEmail').mockResolvedValue(true);
 let server, vite, browser, context, page, origin;
+// Use the installed Edge on Windows; CI can install Chromium via Playwright.
+const browserChannel = process.env.SECURITY_BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : undefined);
 
 beforeAll(async () => {
   await fixture.initialize();
@@ -31,9 +33,7 @@ beforeAll(async () => {
   origin = 'http://127.0.0.1:'+server.address().port;
   process.env.CORS_ALLOWED_ORIGINS = origin;
   app = require('../src/app');
-  // Use the installed Edge on Windows; CI can install Chromium via Playwright.
-  const channel = process.env.SECURITY_BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : undefined);
-  browser = await chromium.launch({headless:true,...(channel ? {channel} : {})});
+  browser = await chromium.launch({headless:true,...(browserChannel ? {channel: browserChannel} : {})});
 }, 60000);
 beforeEach(async () => {
   await db.runAsync('DELETE FROM FaturasSaaS');
@@ -134,5 +134,6 @@ it('valida cadastro, edição, pagamento, comunicação e recuperação no naveg
   await screenshot('08-recuperacao');
   expect(await page.locator('body').innerText()).not.toContain('arena123');
   expect(errors).toEqual([]);
-  await fs.writeFile(path.join(output,'browser-report.json'),JSON.stringify({browser:'Edge headless',viewports:['1440x1000','390x844'],passed:true,screenshots:8,pageErrors:errors,dialogs,externalTraffic:'blocked',database:':memory:',email:'mocked'},null,2));
+  const browserName = browserChannel === 'msedge' ? 'Edge' : browserChannel || 'Chromium';
+  await fs.writeFile(path.join(output,'browser-report.json'),JSON.stringify({browser:`${browserName} headless`,viewports:['1440x1000','390x844'],passed:true,screenshots:8,pageErrors:errors,dialogs,externalTraffic:'blocked',database:':memory:',email:'mocked'},null,2));
 },120000);

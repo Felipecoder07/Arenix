@@ -50,6 +50,7 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
     }
     location /arena/ { try_files $uri /athlete/index.html; }
+    location /athlete/arena/ { try_files $uri /athlete/index.html; }
     location /athlete/ { try_files $uri =404; }
     location /assets/ { try_files $uri =404; }
     location / { try_files $uri /index.html; }

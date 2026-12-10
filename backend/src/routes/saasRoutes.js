@@ -12,6 +12,7 @@ router.use(verifySuperAdmin);
 router.get('/arenas', saasController.getArenas);
 router.post('/arenas', saasController.createArena);
 router.get('/arenas/:id', saasController.getArenaById);
+router.post('/arenas/:id/convite/reenvio', saasController.resendArenaInvitation);
 router.put('/arenas/:id', saasController.updateArena);
 router.delete('/arenas/:id', saasController.deleteArena);
 router.patch('/arenas/:id/status', saasController.toggleArenaStatus);
@@ -21,6 +22,8 @@ router.put('/planos/:id', saasController.updatePlanoSaaS);
 router.patch('/arenas/:id/plano', saasController.updateArenaPlan);
 router.get('/arenas/:id/faturas', saasController.getFaturasSaaS);
 router.post('/faturas/:id/pagar', saasController.payFaturaSaaS);
+router.get('/faturas/:id/conciliacao', saasController.getInvoiceReconciliation);
+router.post('/faturas/:id/conciliacao', saasController.consultInvoiceReconciliation);
 
 router.get('/metrics', saasController.getMetrics);
 
@@ -36,6 +39,18 @@ router.get('/usuarios/:id/acessos', saasController.getUsuarioAcessos);
 
 router.get('/comunicados', saasController.getComunicadosSaaS);
 router.post('/comunicados', saasController.createComunicadoSaaS);
+router.get('/comunicados/:id/entregas', async (req, res, next) => {
+  try {
+    const entregas = await require('../services/comunicadoService').listarEntregas(req.params.id);
+    res.json({ entregas });
+  } catch (error) { next(error); }
+});
+router.post('/comunicados/:id/reenvio', async (req, res, next) => {
+  try {
+    await require('../services/comunicadoService').reagendarEntrega(req.params.id, req.body?.email);
+    res.status(202).json({ message: 'Entrega enfileirada para reenvio.' });
+  } catch (error) { next(error); }
+});
 router.delete('/comunicados/:id', saasController.deleteComunicadoSaaS);
 
 router.get('/configuracoes', saasController.getConfiguracoesSaaS);

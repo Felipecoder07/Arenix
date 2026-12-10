@@ -26,7 +26,7 @@ export interface ArenaStaff {
   email: string;
   role: 'admin' | 'gerente' | 'recepcionista';
   status: 'ativa' | 'bloqueada';
-  lastAccess: string;
+  lastAccess: string | null;
 }
 
 export interface ArenaLog {
@@ -61,9 +61,26 @@ export interface ArenaDetails extends SaaSArena {
   administradores: ArenaStaff[];
   usuarios: ArenaStaff[];
   logs: ArenaLog[];
+  ativacao_responsavel?: ArenaInvitation;
+  bloqueio?: ArenaBlock | null;
+}
+
+export interface ArenaBlock {
+  motivo: 'manual' | 'inadimplencia' | 'estorno' | 'cadastro' | 'desconhecido';
+  registrado_em: string | null;
+  responsavel: string | null;
+  faturas: Pick<SaaSInvoice, 'id' | 'data_vencimento' | 'status' | 'valor'>[];
+}
+
+export interface ArenaInvitation {
+  status: 'pendente' | 'ativado' | 'desconhecido';
+  ultimo_envio_em: number | null;
+  resultado_envio: 'enviando' | 'aceito' | 'falhou' | 'incerto' | null;
+  pode_reenviar: boolean;
 }
 
 export interface Announcement {
+  ativo?: number;
   scheduledAt?: string;
   state?: string;
   failedDeliveries?: number;

@@ -20,33 +20,10 @@ assert.equal(fs.existsSync('.env'), false, 'Unexpected dotenv in isolated instan
 global.fetch = require('./homologacao_network.cjs').installNetworkGuard(config, target, manifest.digest);
 const db = require(path.join(target, 'backend/src/config/database'));
 async function initialize() {
+  await db.ready;
   const databases = await db.allAsync('PRAGMA database_list');
   assert.equal(path.resolve(databases.find(row => row.name === 'main').file), path.join(target, 'backend/data/courtmanager.sqlite'));
-  await new Promise((resolve, reject) => {
-    let pending = 0, scheduling = true, firstError;
-    const originals = {};
-    const finished = () => {
-      if (scheduling || pending) return;
-      Object.assign(db, originals);
-      firstError ? reject(firstError) : resolve();
-    };
-    for (const method of ['run', 'get', 'all', 'exec']) {
-      originals[method] = db[method];
-      db[method] = function (...args) {
-        const callback = typeof args.at(-1) === 'function' ? args.pop() : null;
-        pending++;
-        return originals[method].call(this, ...args, function (error, ...values) {
-          if (error && !/duplicate column name/i.test(error.message)) firstError ||= error;
-          try { callback?.call(this, error, ...values); }
-          catch (failure) { firstError ||= failure; }
-          finally { pending--; finished(); }
-        });
-      };
-    }
-    try { require(path.join(target, 'backend/src/config/init_db'))(); } catch (error) { firstError = error; }
-    scheduling = false;
-    finished();
-  });
+  await require(path.join(target, 'backend/src/config/init_db'))();
   await require(path.join(target, 'backend/src/config/securitySchema')).ensureSecuritySchema(db);
   if (!(await db.getAsync('SELECT COUNT(*) AS count FROM Arenas')).count) {
     const login = JSON.parse(fs.readFileSync(path.join(target, 'login.json')));

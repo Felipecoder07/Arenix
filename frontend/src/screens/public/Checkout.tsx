@@ -1,8 +1,44 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { apiFetch as fetch } from '../../utils/apiFetch';
+import { apiFetch } from '../../utils/apiFetch';
 import { safeStorage } from '../../utils/safeStorage';
 import { errorMessage } from '../../utils/errorMessage';
+
+type CheckoutAvailability =
+  | { status: 'loading' | 'closed' | 'error' }
+  | { status: 'open'; termsOfUseUrl: string | null; privacyPolicyUrl: string | null };
+
+function readPublicDocumentUrl(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== 'string') throw new Error('URL de documento inválida.');
+
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.username || url.password) {
+    throw new Error('URL de documento inválida.');
+  }
+  return url.href;
+}
+
+async function loadCheckoutAvailability(signal: AbortSignal): Promise<CheckoutAvailability> {
+  const response = await fetch('/api/auth/cadastro-comercial', { cache: 'no-store', signal });
+  if (!response.ok) throw new Error('Erro ao consultar o cadastro comercial.');
+
+  const data: unknown = await response.json();
+  if (!data || typeof data !== 'object' || !('habilitado' in data) || typeof data.habilitado !== 'boolean' ||
+      !('termos_url' in data) || !('privacidade_url' in data)) {
+    throw new Error('Resposta inválida do cadastro comercial.');
+  }
+
+  const termsOfUseUrl = readPublicDocumentUrl(data.termos_url);
+  const privacyPolicyUrl = readPublicDocumentUrl(data.privacidade_url);
+  return data.habilitado ? { status: 'open', termsOfUseUrl, privacyPolicyUrl } : { status: 'closed' };
+}
+
+const CHECKOUT_STATUS_MESSAGES = {
+  loading: 'Verificando a disponibilidade do cadastro…',
+  closed: 'O cadastro de novas arenas está fechado no momento.',
+  error: 'Não foi possível verificar a disponibilidade do cadastro.'
+};
 
 const DEFAULT_PLANOS = [
   { id: 1, nome: 'Basic', max_quadras: 3, max_usuarios: 3, valor_mensal: 49.99 },
@@ -56,7 +92,7 @@ const performRegistrationAndLogin = async (
   formData: Record<string, string>,
   navigate: (path: string) => void
 ) => {
-  const response = await fetch('/api/auth/register', {
+  const response = await apiFetch('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -78,7 +114,7 @@ const performRegistrationAndLogin = async (
     throw new Error(data.error || 'Erro ao criar conta. Verifique os dados.');
   }
 
-  const loginResponse = await fetch('/api/auth/login', {
+  const loginResponse = await apiFetch('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: formData.resp_email, senha: formData.resp_senha })
@@ -273,23 +309,38 @@ export function Checkout() {
   const [errors, setErrors] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [availability, setAvailability] = useState<CheckoutAvailability>({ status: 'loading' });
+  const [availabilityAttempt, setAvailabilityAttempt] = useState(0);
+  const planSelectedByUser = useRef(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadCheckoutAvailability(controller.signal)
+      .then(result => {
+        if (!controller.signal.aborted) setAvailability(result);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setAvailability({ status: 'error' });
+      });
+
+    return () => controller.abort();
+  }, [availabilityAttempt]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const planoParam = params.get('plano');
 
-    fetch('/api/auth/planos')
+    apiFetch('/api/auth/planos')
       .then(res => res.json())
       .then(data => {
         if (Array.isArray(data) && data.length > 0) {
           setPlanosPublicos(data);
-          if (planoParam && data.some(p => String(p.id) === planoParam || p.nome.toLowerCase() === planoParam.toLowerCase())) {
-            const found = data.find(p => String(p.id) === planoParam || p.nome.toLowerCase() === planoParam.toLowerCase());
-            setFormData(prev => ({ ...prev, plano: String(found ? found.id : planoParam) }));
-          } else {
-            const pro = data.find(p => p.nome.toLowerCase() === 'pro');
-            setFormData(prev => ({ ...prev, plano: String(pro ? pro.id : data[0].id) }));
-          }
+          const requested = planoParam && data.find(p => String(p.id) === planoParam || p.nome.toLowerCase() === planoParam.toLowerCase());
+          const suggested = requested || data.find(p => p.nome.toLowerCase() === 'pro') || data[0];
+          const preserveSelection = planSelectedByUser.current;
+          setFormData(prev => preserveSelection && data.some(p => String(p.id) === prev.plano)
+            ? prev
+            : { ...prev, plano: String(suggested.id) });
         }
       })
       .catch(err => console.error('Erro ao buscar planos públicos:', err));
@@ -315,6 +366,7 @@ export function Checkout() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (availability.status !== 'open' || isSubmitting) return;
     setErrorMsg('');
 
     const validation = validateCheckoutForm(formData);
@@ -426,13 +478,15 @@ export function Checkout() {
             <h2 className="text-[27px] leading-tight text-[#071915] font-normal tracking-[-0.6px]">
               Criar conta da Arena
             </h2>
-            <p className="text-[13px] leading-[16px] text-[#8A8177] font-normal">
-              Preencha os dados da arena e do responsável. Em 2 minutos você acessa o sistema.
-            </p>
+            {availability.status === 'open' && (
+              <p className="text-[13px] leading-[16px] text-[#8A8177] font-normal">
+                Preencha os dados da arena e do responsável. Em 2 minutos você acessa o sistema.
+              </p>
+            )}
           </div>
 
           {/* Formulário */}
-          <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-3 w-full">
+          {availability.status === 'open' ? <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-3 w-full">
             {/* SEÇÃO DADOS DA ARENA */}
             <div className="border-t border-[#E3DACE] pt-2 flex flex-col gap-2">
               <span className="text-[12px] font-extrabold text-[#071915]">Dados da Arena</span>
@@ -650,7 +704,10 @@ export function Checkout() {
                   return (
                     <div
                       key={p.id}
-                      onClick={() => setFormData(prev => ({ ...prev, plano: String(p.id) }))}
+                      onClick={() => {
+                        planSelectedByUser.current = true;
+                        setFormData(prev => ({ ...prev, plano: String(p.id) }));
+                      }}
                       className={`box-border w-full h-[50px] shrink-0 flex flex-row gap-3 px-4 justify-start items-center rounded-[10px] cursor-pointer transition-all ${
                         isSelected
                           ? 'bg-[#F1EDE6] outline outline-[1.5px] outline-[#171512] -outline-offset-[0.75px]'
@@ -682,9 +739,12 @@ export function Checkout() {
             </div>
 
             {/* Termos de Uso */}
-            <p className="text-[11px] leading-[14px] text-[#8A8177] m-0">
-              Ao criar a conta, você concorda com os Termos de Uso e a Política de Privacidade. Seus dados são protegidos conforme a LGPD.
-            </p>
+            {availability.termsOfUseUrl && availability.privacyPolicyUrl && (
+              <p className="text-[11px] leading-[14px] text-[#8A8177] m-0">
+                Consulte os <a href={availability.termsOfUseUrl} target="_blank" rel="noreferrer" className="underline">Termos de Uso</a> e a{' '}
+                <a href={availability.privacyPolicyUrl} target="_blank" rel="noreferrer" className="underline">Política de Privacidade</a> antes de criar a conta.
+              </p>
+            )}
 
             {/* Mensagem de Erro */}
             {errorMsg && (
@@ -705,7 +765,25 @@ export function Checkout() {
               <span>{isSubmitting ? 'Criando conta...' : 'Criar conta e começar grátis'}</span>
               <IconArrowRight />
             </button>
-          </form>
+          </form> : (
+            <div className="flex flex-col gap-2 rounded-[10px] border border-[#E3DACE] p-4 text-sm text-[#071915]">
+              <p role={availability.status === 'error' ? 'alert' : 'status'} className="m-0">
+                {CHECKOUT_STATUS_MESSAGES[availability.status]}
+              </p>
+              {availability.status === 'error' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAvailability({ status: 'loading' });
+                    setAvailabilityAttempt(prev => prev + 1);
+                  }}
+                  className="self-start font-semibold underline"
+                >
+                  Tentar novamente
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Link Já Tem Conta */}
           <div className="w-full flex justify-center items-center gap-1 text-[13px] mt-1">

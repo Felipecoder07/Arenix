@@ -5,6 +5,7 @@ const { login, logout, register, forgotPassword, resetPassword } = require('../c
 const { loginLimiter, recoveryLimiter } = require('../middlewares/rateLimiter');
 const { verifyToken } = require('../middlewares/auth');
 const db = require('../config/database');
+const { publicArenaSignup } = require('../config/publicArenaSignup');
 
 router.post('/login', loginLimiter, login);
 router.post('/register', recoveryLimiter, register);
@@ -12,6 +13,10 @@ router.post('/alterar-senha', verifyToken, recoveryLimiter, require('../controll
 router.post('/logout', verifyToken, logout);
 router.post('/forgot-password', recoveryLimiter, forgotPassword);
 router.post('/reset-password', recoveryLimiter, resetPassword);
+
+router.get('/cadastro-comercial', (req, res) => {
+  res.set('Cache-Control', 'no-store').json(publicArenaSignup());
+});
 
 // Rota pública para obter planos na Landing Page
 router.get('/planos', async (req, res) => {

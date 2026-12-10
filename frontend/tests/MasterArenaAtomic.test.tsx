@@ -37,3 +37,42 @@ test.each([true, false])('salva dados e plano em uma requisição; sucesso=%s', 
   }
   expect(writes).toHaveLength(1);
 });
+
+test('mostra a falha do convite e confirma o reenvio na mesma arena sem repetir a solicitação em curso', async () => {
+  const pending = { status: 'pendente', ultimo_envio_em: null, resultado_envio: null, pode_reenviar: true };
+  const arena = { id: 1, nome: 'Arena A', email: 'a@example.test', telefone: '', endereco: '', plano_id: 1,
+    plano_nome: 'Basic', dia_vencimento: 17, status: 1, quadras: 1, usuarios: [], administradores: [], logs: [],
+    ativacao_responsavel: pending };
+  const failed = { ...pending, ultimo_envio_em: Date.now(), resultado_envio: 'falhou' };
+  const accepted = { ...failed, resultado_envio: 'aceito' };
+  let finishResend!: (response: { ok: boolean; status: number; json: () => Promise<unknown> }) => void;
+  const resendResponse = new Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>(resolve => { finishResend = resolve; });
+  const writes: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
+    const url = String(input);
+    if (options?.method === 'POST') {
+      writes.push(url);
+      if (writes.length === 1) {
+        return { ok: false, status: 503, json: async () => ({ error: 'Falha no envio do convite.', ativacao_responsavel: failed }) };
+      }
+      return resendResponse;
+    }
+    return { ok: true, json: async () => (url.endsWith('/planos') || url.endsWith('/faturas') ? [] : arena) };
+  }));
+
+  render(<MemoryRouter initialEntries={['/?id=1']}><MasterArenaDetalhe onNavigate={() => {}} /></MemoryRouter>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Reenviar convite' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Falha no envio do convite.');
+  expect(screen.getByText('Falha no envio')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Reenviar convite' }));
+  const sending = screen.getByRole('button', { name: 'Enviando…' });
+  expect(sending).toBeDisabled();
+  fireEvent.click(sending);
+  finishResend({ ok: true, status: 200, json: async () => ({ ativacao_responsavel: accepted }) });
+
+  expect(await screen.findByText('Aceito pelo serviço de e-mail')).toBeInTheDocument();
+  expect(screen.getByText('Ativação pendente')).toBeInTheDocument();
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(writes).toEqual(['/api/saas/arenas/1/convite/reenvio', '/api/saas/arenas/1/convite/reenvio']);
+});
