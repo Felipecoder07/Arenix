@@ -51,7 +51,7 @@ router.get('/manutencao', async (req, res) => {
 router.get('/me', verifyToken, async (req, res) => {
   try {
     const user = await db.getAsync(`
-      SELECT u.id, u.nome, u.email, u.perfil, u.tenant_id, a.nome as arena_nome, a.slug as arena_slug
+      SELECT u.id, u.nome, u.email, u.perfil, u.tenant_id, a.nome as arena_nome, a.slug as arena_slug, a.status as arena_status
       FROM Usuarios u
       LEFT JOIN Arenas a ON u.tenant_id = a.id
       WHERE u.id = ?
@@ -70,7 +70,8 @@ router.get('/me', verifyToken, async (req, res) => {
         perfil: user.perfil,
         tenant_id: user.tenant_id,
         arena_nome: user.arena_nome,
-        arena_slug: user.arena_slug
+        arena_slug: user.arena_slug,
+        arena_status: user.arena_status
       }
     });
   } catch (err) {

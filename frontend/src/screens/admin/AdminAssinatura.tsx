@@ -1498,7 +1498,6 @@ export function AdminAssinatura() {
                   Aguardando confirmação do pagamento em tempo real...
                 </div>
 
-                {/* Botões de Ação para Desenvolvedor / Simulação */}
                 <div className="flex gap-2 w-full pt-1">
                   <button
                     type="button"
@@ -1523,7 +1522,7 @@ export function AdminAssinatura() {
                     Verificar Agora
                   </button>
 
-                  <button
+                  {import.meta.env.MODE === 'test' && <button
                     type="button"
                     onClick={async () => {
                       if (!faturaSelecionada) return;
@@ -1546,7 +1545,7 @@ export function AdminAssinatura() {
                     className="flex-1 py-2 rounded-xl bg-[#071915] text-[#C9FF3B] text-xs font-bold hover:bg-[#122822] transition-colors"
                   >
                     🧪 Simular Aprovação
-                  </button>
+                  </button>}
                 </div>
               </div>
             ) : null}

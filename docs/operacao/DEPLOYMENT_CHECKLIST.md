@@ -58,7 +58,7 @@ Publicar `frontend/dist` na raiz estática e `tela cliente/dist` em `/athlete/`.
 - [ ] Validar DNS, certificados, `nginx -t`, as duas interfaces e reinício automático; bloquear acesso público direto à porta Node.
 - [ ] Habilitar HSTS depois de comprovar HTTPS no destino.
 
-Execute `npm run check:local` com o ambiente privado do serviço já carregado para usar o `APP_DATA_DIR`, o keyring e as mesmas regras de inicialização. O comando lê o SQLite e confere integridade, esquema de segredos, filas e configuração. Em produção, configuração reprovada faz o comando retornar erro. A homologação no destino continua registrada no checklist.
+Execute `npm run check:local -- --service-env` com o ambiente privado do serviço carregado. O comando usa as variáveis do processo, abre o SQLite de `APP_DATA_DIR` em leitura e confere integridade, esquema de segredos, filas e configuração. Em produção, configuração reprovada faz o comando retornar erro. A homologação no destino continua registrada no checklist.
 
 ## Provedores e homologação
 

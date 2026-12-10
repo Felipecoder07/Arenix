@@ -2,6 +2,7 @@ const http = require('node:http');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
+const request = require('supertest');
 const fixture = require('./helpers/securityFixture.cjs');
 const { db } = fixture;
 vi.spyOn(require('../src/services/emailService'), 'sendEmail').mockResolvedValue(true);
@@ -78,7 +79,7 @@ it('gestor entra pela tela, consulta clientes e sai com revogacao efetiva', asyn
   expect(replay.status()).toBe(401);
 }, 60000);
 
-async function athleteCheckout() {
+async function athleteLogin() {
   const origin = sites[1].origin;
   await page.goto(origin + '/arena/arena-a');
   await page.getByRole('button', { name: 'Entrar', exact: true }).click();
@@ -86,6 +87,10 @@ async function athleteCheckout() {
   await page.getByPlaceholder('Sua Senha (mín. 8 caracteres)').fill(fixture.PASSWORD);
   await page.getByRole('button', { name: 'Entrar e Continuar' }).click();
   await page.getByRole('button', { name: 'Entrar e Continuar' }).waitFor({ state: 'hidden' });
+}
+
+async function athleteCheckout() {
+  await athleteLogin();
   const dates = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Escolha a data' }) });
   await dates.getByRole('button').nth(1).click();
   await page.getByRole('button', { name: /^08:00/ }).click();
@@ -116,21 +121,28 @@ async function athleteCheckout() {
   return result;
 }
 
-async function enablePendingPixGateway() {
+async function enablePixGateway() {
   await db.runAsync("UPDATE Arenas SET gateway_access_token='FIXTURE-ARENA-TOKEN', gateway_user_id='123' WHERE id=1");
-  vi.stubGlobal('fetch', vi.fn(async (url, options = {}) => {
+  let status = 'pending';
+  const provider = vi.fn(async (url, options = {}) => {
     if (url === 'https://api.mercadopago.com/v1/payments' && options.method === 'POST') {
       return { ok: true, json: async () => require('./helpers/pixProvider.cjs')(options) };
     }
     if (url === 'https://api.mercadopago.com/v1/payments/991') {
-      return { ok: true, json: async () => ({ id: 991, status: 'pending', transaction_amount: 100, currency_id: 'BRL', collector_id: '123' }) };
+      const payment = { id: 991, status, transaction_amount: 100, currency_id: 'BRL', collector_id: '123' };
+      return { ok: true, json: async () => payment };
+    }
+    if (url === 'https://api.mercadopago.com/v1/payments/991/refunds' && options.method === 'POST') {
+      return { ok: true, json: async () => ({ id: 701, payment_id: 991, status: 'approved', amount: 100 }) };
     }
     throw new Error('Unexpected external request: ' + url);
-  }));
+  });
+  vi.stubGlobal('fetch', provider);
+  return { provider, approve: () => { status = 'approved'; } };
 }
 
 it('atleta entra, gera Pix pelo provedor e solicita cancelamento com cobranca pendente', async () => {
-  await enablePendingPixGateway();
+  await enablePixGateway();
   const result = await athleteCheckout();
   const denied = await browser.newContext();
   try {
@@ -143,10 +155,11 @@ it('atleta entra, gera Pix pelo provedor e solicita cancelamento com cobranca pe
   const row = await db.getAsync('SELECT status FROM Reservas WHERE id=?', [result.reserva_id]);
   expect(row.status).toBe('Cancelamento pendente');
   expect(await db.getAsync('SELECT reserva_id FROM BookingCancellations WHERE reserva_id=?', [result.reserva_id])).toBeTruthy();
+  expect(await db.getAsync('SELECT COUNT(*) AS count FROM Pagamentos WHERE reserva_id=?', [result.reserva_id])).toEqual({ count: 0 });
 }, 60000);
 
 it('visitante conclui checkout sem conta e recebe acesso restrito somente ao grupo criado', async () => {
-  await enablePendingPixGateway();
+  await enablePixGateway();
   const origin = sites[1].origin;
   await page.goto(origin + '/arena/arena-a');
   const dates = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Escolha a data' }) });
@@ -202,37 +215,89 @@ it('visitante conclui checkout sem conta e recebe acesso restrito somente ao gru
   expect((await db.getAsync('SELECT status FROM Reservas WHERE id=?', [booking.id])).status).toBe('Cancelamento pendente');
 }, 60000);
 
-it.each(['aprovacao', 'desistencia'])('checkout com provedor simulado: %s', async scenario => {
-  await db.runAsync("UPDATE Arenas SET gateway_access_token='FIXTURE-ARENA-TOKEN', gateway_user_id='123' WHERE id=1");
-  let approved = false;
-  const provider = vi.fn(async (url, options = {}) => {
-    if (url === 'https://api.mercadopago.com/v1/payments' && options.method === 'POST') {
-      expect(JSON.parse(options.body).transaction_amount).toBe(100);
-      return { ok: true, json: async () => require('./helpers/pixProvider.cjs')(options) };
-    }
-    if (url === 'https://api.mercadopago.com/v1/payments/991') {
-      return { ok: true, json: async () => ({ id: 991, status: approved ? 'approved' : 'pending', transaction_amount: 100, currency_id: 'BRL', collector_id: '123' }) };
-    }
-    throw new Error('Unexpected external request: ' + url);
-  });
-  vi.stubGlobal('fetch', provider);
+it('confirma o Pix dinâmico do atleta por webhook assinado e mantém um único crédito ao repetir a notificação', async () => {
+  const { provider, approve } = await enablePixGateway();
+  const tenantUrl = sites[1].origin + '/api/public/tenant/arena-a';
+  // Pause polling so the webhook has to settle the payment before the browser sees it.
+  const pollRoute = '**/status-reserva/**';
+  await page.route(pollRoute, route => route.abort());
   const result = await athleteCheckout();
-  expect(result.gateway_ref).toBe('991');
-  if (scenario === 'desistencia') {
-    const cancellation = page.waitForResponse(response => response.url().endsWith('/cancelar-pendente'));
-    await page.getByRole('button', { name: 'Fechar', exact: true }).click();
-    expect((await cancellation).ok()).toBe(true);
-    expect((await db.getAsync('SELECT status FROM Reservas WHERE id=?', [result.reserva_id])).status).toBe('Cancelamento pendente');
-    expect(await db.getAsync('SELECT COUNT(*) AS count FROM Pagamentos WHERE reserva_id=?', [result.reserva_id])).toEqual({ count: 0 });
-    return;
-  }
-  approved = true;
+  const id = result.reserva_id;
+  expect(result).toMatchObject({ gateway_ref: '991', copia_cola: 'fixture-pix', manual_confirmation: false });
+  await page.getByAltText('QR Code Pix').waitFor();
+  expect(provider.mock.calls.filter(([url, options]) => url.endsWith('/payments') && options.method === 'POST')).toHaveLength(1);
+  expect(JSON.parse(provider.mock.calls[0][1].body)).toMatchObject({ transaction_amount: 100 });
+
+  const statusUrl = `${tenantUrl}/status-reserva/${id}`;
+  const pending = await context.request.get(statusUrl);
+  expect(pending.status()).toBe(200);
+  expect(await pending.json()).toMatchObject({ status: 'Pendente', status_pagamento: 'Pendente' });
+  expect((await fixture.signedWebhook(app, 991, { secret: 'fixture-invalid-signature' })).status).toBe(403);
+  expect(await db.getAsync('SELECT amount_cents FROM GatewayCredits WHERE gateway_ref=?', [result.gateway_ref])).toBeUndefined();
+
+  approve();
   expect((await fixture.signedWebhook(app, 991)).status).toBe(200);
+  expect(await db.getAsync('SELECT status, status_pagamento FROM Reservas WHERE id=?', [id]))
+    .toEqual({ status: 'Confirmada', status_pagamento: 'Pago' });
   expect((await fixture.signedWebhook(app, 991)).status).toBe(200);
+  expect(await db.allAsync('SELECT amount_cents FROM GatewayCredits WHERE gateway_ref=?', ['991']))
+    .toEqual([{ amount_cents: 10000 }]);
+  expect(await db.allAsync('SELECT reserva_id, amount_cents FROM PaymentAllocations WHERE gateway_ref=?', ['991']))
+    .toEqual([{ reserva_id: id, amount_cents: 10000 }]);
+  expect(await db.allAsync('SELECT valor, metodo FROM Pagamentos WHERE reserva_id=?', [id]))
+    .toEqual([{ valor: 10000, metodo: 'Pix Online' }]);
+
+  const settled = await context.request.get(statusUrl);
+  expect(settled.status()).toBe(200);
+  expect(await settled.json()).toEqual({ reserva_id: id, status: 'Confirmada', status_pagamento: 'Pago' });
+  const slot = await db.getAsync('SELECT data_reserva, hora_inicio, quadra_id FROM Reservas WHERE id=?', [id]);
+  const availability = await context.request.get(`${tenantUrl}/disponibilidade?data=${slot.data_reserva}&quadra_id=${slot.quadra_id}`);
+  expect(availability.status()).toBe(200);
+  const { quadras } = await availability.json();
+  const court = quadras.find(court => court.quadra_id === slot.quadra_id);
+  expect(court.slots).toContainEqual(expect.objectContaining({ hora_inicio: slot.hora_inicio, status: 'ocupado' }));
+
+  await page.unroute(pollRoute);
   await page.getByRole('heading', { name: 'Reserva Garantida!' }).waitFor();
-  expect(await db.getAsync('SELECT COUNT(*) AS count, SUM(valor) AS total FROM Pagamentos WHERE reserva_id=?', [result.reserva_id]))
-    .toEqual({ count: 1, total: 10000 });
-  expect((await db.getAsync('SELECT status_pagamento FROM Reservas WHERE id=?', [result.reserva_id])).status_pagamento).toBe('Pago');
   await page.getByRole('button', { name: 'Ver Minhas Reservas', exact: true }).click();
-  expect(await db.getAsync('SELECT reserva_id FROM BookingCancellations WHERE reserva_id=?', [result.reserva_id])).toBeUndefined();
+  await page.getByRole('button', { name: `Comprovante #${id}`, exact: true }).waitFor();
+  await page.getByText('Confirmada · Pago', { exact: true }).waitFor();
+  expect(await db.getAsync('SELECT reserva_id FROM BookingCancellations WHERE reserva_id=?', [id])).toBeUndefined();
+}, 60000);
+
+it('atleta cancela pelo portal uma reserva paga, confirma o estorno e libera o horário', async () => {
+  const { provider, approve } = await enablePixGateway();
+  const bookingDate = '2099-12-01';
+  await db.runAsync('UPDATE Reservas SET grupo_id=NULL WHERE id=1');
+  const owner = await fixture.login(app, fixture.actors.owner);
+  const charge = await fixture.auth(request(app).post('/api/pagamentos/gateway/cobranca'), owner)
+    .send({ reserva_id: 1, metodo: 'Pix' }).expect(200);
+  expect(charge.body.gateway_ref).toBe('991');
+  approve();
+  expect((await fixture.signedWebhook(app, 991)).status).toBe(200);
+
+  await athleteLogin();
+  await page.getByRole('button', { name: 'Minhas Reservas', exact: true }).click();
+  const card = page.locator('div.rounded-2xl.border').filter({
+    has: page.getByRole('button', { name: 'Comprovante #1', exact: true }),
+  });
+  await card.getByText('Confirmada · Pago', { exact: true }).waitFor();
+  await card.getByRole('button', { name: 'Cancelar Reserva', exact: true }).click();
+  const canceled = page.waitForResponse(response => response.url().endsWith('/cancelar-reserva/1') && response.request().method() === 'POST');
+  await page.getByRole('button', { name: 'Confirmar Cancelamento', exact: true }).click();
+  expect((await canceled).status()).toBe(200);
+  await card.getByText('Cancelada', { exact: true }).waitFor();
+  const refunds = provider.mock.calls.filter(([url, options]) => url.endsWith('/991/refunds') && options.method === 'POST');
+  expect(refunds).toHaveLength(1);
+  expect(JSON.parse(refunds[0][1].body)).toEqual({ amount: 100 });
+  expect((await fixture.signedWebhook(app, 991)).status).toBe(200);
+  expect(await db.allAsync('SELECT valor, metodo FROM Pagamentos WHERE reserva_id=1 ORDER BY id'))
+    .toEqual([{ valor: 10000, metodo: 'Pix Online' }, { valor: -10000, metodo: 'Estorno' }]);
+  expect(await db.getAsync('SELECT status FROM TransacoesGateway WHERE gateway_ref=?', ['991'])).toEqual({ status: 'Estornado' });
+
+  const availability = await context.request.get(`${sites[1].origin}/api/public/tenant/arena-a/disponibilidade?data=${bookingDate}&quadra_id=1`);
+  expect(availability.status()).toBe(200);
+  const { quadras } = await availability.json();
+  expect(quadras[0].slots).toContainEqual(expect.objectContaining({ hora_inicio: '10:00', status: 'disponivel' }));
+  expect(quadras[0].slots).toContainEqual(expect.objectContaining({ hora_inicio: '11:00', status: 'ocupado' }));
 }, 60000);

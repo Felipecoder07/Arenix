@@ -1,6 +1,6 @@
 # Testes E2E funcionais
 
-Execute em `backend`:
+Execute na raiz do repositório:
 
 ```powershell
 npm.cmd run test:e2e
@@ -9,6 +9,7 @@ npm.cmd run test:e2e
 A suíte usa Playwright com Edge invisível no Windows. Em outros ambientes,
 é necessário ter o Chromium do Playwright instalado. A variável
 `SECURITY_BROWSER_CHANNEL` permite selecionar outro canal instalado.
+O comando da raiz reúne as jornadas funcionais, do Admin Master e de segurança de navegador. [Central de testes](../../tests/README.md)
 
 Os dois portais são servidos pelo Vite em portas locais aleatórias, com a API
 Express real e SQLite em memória. O teste não abre o banco de desenvolvimento,
@@ -24,12 +25,16 @@ da aplicação; nenhum dinheiro é movimentado.
 - Atleta: login pela tela, escolha de data e horário, checkout de R$ 100,
   geração de Pix e correspondência com os 10.000 centavos no banco.
 - Bloqueio de consulta da compra por outro navegador sem autenticação.
-- Desistência pelo modal: registra cancelamento de reserva sem cobrança em
-  processamento no provedor.
 - Desistência com cobrança pendente no provedor: mantém a reserva retida para
   conciliação, sem criar crédito de pagamento.
-- Pix aprovado: webhook assinado, atualização automática da tela e crédito
-  único mesmo com entrega duplicada do webhook.
+- Visitante: faz o checkout sem conta e recebe acesso restrito à própria compra.
+- Pix aprovado: webhook assinado, atualização da tela e da disponibilidade,
+  comprovante em **Minhas Reservas** e crédito único com entrega duplicada.
+- Estorno: cancelamento da reserva paga, devolução simulada e reabertura do horário.
+- Master: criação e edição da arena, baixa manual, comunicados, reenvio de
+  convite, ativação do responsável e login pelo link recebido.
+- Cadastro comercial: checkout fechado, cadastro com trial e cadastro com
+  fatura inicial, incluindo encaminhamento direto para a regularização.
 - Segurança de navegador já existente: conteúdo de cliente renderizado como
   texto, cookie HttpOnly, exigência de CSRF e bloqueio de upload ativo.
 
@@ -39,12 +44,7 @@ Esta cobertura não representa todas as funcionalidades do sistema. Google real,
 e-mail real, Mercado Pago real, outros navegadores e topologia de produção
 continuam exigindo validação específica.
 
-A interface do atleta atualmente abre o login ao avançar para o checkout sem
-uma conta autenticada (`handleProceedCheckout` em `tela cliente/src/App.tsx`).
-Não há opção de continuar como visitante nessa tela. Portanto, o suporte a
-visitante da API não equivale a um fluxo de visitante completo validado no
-navegador. Essa lacuna precisa ser resolvida antes de declarar esse aceite
-concluído.
+O ensaio dos builds reais verifica as rotas do painel, do portal e dos ativos na mesma origem do servidor Node. Os cenários com navegador usam Vite e banco isolado. A topologia Nginx ou Render publicada continua a ser verificada no destino. [Matriz e limites](../../tests/README.md)
 
 ## Correção encontrada pela suíte
 

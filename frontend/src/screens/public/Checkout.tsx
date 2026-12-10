@@ -129,7 +129,7 @@ const performRegistrationAndLogin = async (
     if (loginData.usuario.arena_slug) {
       safeStorage.setItem('arena_slug', loginData.usuario.arena_slug);
     }
-    navigate('/admin/dashboard');
+    navigate(loginData.usuario.arena_status === 0 ? '/admin/assinatura' : '/admin/dashboard');
   } else {
     navigate('/login');
   }

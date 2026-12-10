@@ -19,6 +19,7 @@ interface Props {
   } | null;
   readonly onClose: () => void;
   readonly onCancelPending?: () => void;
+  readonly onViewReservations?: () => void;
 }
 
 const PIX_DURATION = 15 * 60;
@@ -78,7 +79,8 @@ export default function PixModal({
   data,
   pixPayload,
   onClose,
-  onCancelPending
+  onCancelPending,
+  onViewReservations
 }: Readonly<Props>) {
   const [remaining, setRemaining] = useState(PIX_DURATION);
   const [copied, setCopied] = useState(false);
@@ -283,10 +285,13 @@ export default function PixModal({
 
           {status === 'confirmed' && (
             <button
-              onClick={handleCloseModal}
+              onClick={() => {
+                onClose();
+                onViewReservations?.();
+              }}
               className="w-full py-3.5 px-4 rounded-2xl font-bold text-sm bg-emerald-600 text-white hover:bg-emerald-700 active:scale-[0.99]"
             >
-              Ver Minhas Reservas
+              {onViewReservations ? 'Ver Minhas Reservas' : 'Voltar para os horários'}
             </button>
           )}
 

@@ -1191,6 +1191,7 @@ export default function App() {
         pixPayload={pixPayload}
         onClose={handlePixClose}
         onCancelPending={handleCancelPending}
+        onViewReservations={athlete ? () => setMyResOpen(true) : undefined}
       />
 
       {cardPaymentResult && (

@@ -31,7 +31,8 @@ function deploymentConfiguration() {
 async function main() {
   const backend = path.resolve(__dirname, '..');
   const envFile = path.join(backend, '.env');
-  const configured = fs.existsSync(envFile) ? dotenv.parse(fs.readFileSync(envFile)) : {};
+  const useLocalEnv = !process.argv.includes('--service-env');
+  const configured = useLocalEnv && fs.existsSync(envFile) ? dotenv.parse(fs.readFileSync(envFile)) : {};
   for (const [key, value] of Object.entries(configured)) if (process.env[key] === undefined) process.env[key] = value;
   const filename = fs.realpathSync(path.join(dataDir(), 'courtmanager.sqlite'));
   const db = await new Promise((resolve, reject) => {

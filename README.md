@@ -186,17 +186,24 @@ Acesse `http://localhost:5173/master-login`. O bootstrap preserva um administrad
 Na raiz do projeto:
 
 ```bash
-# Testes das três aplicações
+# Testes das três aplicações e de operação
 npm test
 
-# Testes, tipos, builds, lint e inspeção dos arquivos públicos
+# Listar fluxos e executar uma seleção
+npm test -- --listar
+npm test -- master pagamentos
+
+# Jornadas em navegador real
+npm run test:e2e
+
+# Testes, tipos, builds, lint, ensaio de deploy e inspeção dos arquivos públicos
 npm run validate
 
 # Verificações direcionadas do gateway de pagamentos
 npm run validate:gateway
 ```
 
-A validação integrada executa **10 etapas** e gera logs e um `summary.json` em `artifacts/homologacao/`, com identificação do commit e resultado de cada etapa.
+A validação integrada executa **12 etapas** e gera logs e um `summary.json` em `artifacts/homologacao/`, com identificação do commit e resultado de cada etapa. [Central de testes e mapa dos fluxos](tests/README.md)
 
 A [revisão registrada em 08/10/2026](docs/historico/REVISAO_FINAL_2026-10-08.md) documenta **579 testes aprovados**: 450 no backend, 98 no painel e 31 no portal. Esse número descreve aquela execução; para verificar o estado atual, execute a validação novamente.
 
