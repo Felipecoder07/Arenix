@@ -1,8 +1,9 @@
 const db = require('../config/database');
 const { fetch } = require('../utils/providerHttp');
-const { hash, secret, httpError } = require('../utils/security');
+const { cents, hash, secret, httpError } = require('../utils/security');
 const { paymentError, readPaymentResponse, normalizePaymentError } = require('../utils/paymentProviderError');
 const pix = require('../utils/pixPayment');
+const orders = require('./mercadoPagoOrdersSandbox');
 const pendingStates = ['creating', 'unknown', 'pending'];
 const retryInterval = 30000;
 
@@ -18,8 +19,10 @@ async function masterReceiver(token) {
   return id;
 }
 async function savePayment(attempt, payment) {
-  if (!pix.matches(payment, { amount: attempt.amount_cents, receiver: attempt.receiver_id,
-    reference: attempt.legacy ? null : attempt.id })) throw paymentError('PIX_PROVIDER_INVALID_RESPONSE');
+  const matches = attempt.provider === orders.provider
+    ? orders.isOrderId(payment.id) && ordersPaymentMatches(attempt, payment)
+    : pix.matches(payment, { amount: attempt.amount_cents, receiver: attempt.receiver_id, reference: attempt.legacy ? null : attempt.id });
+  if (!matches) throw paymentError('PIX_PROVIDER_INVALID_RESPONSE');
   if (attempt.gateway_ref && String(payment.id) !== String(attempt.gateway_ref)) {
     throw paymentError('PIX_INVOICE_REFERENCE_MISMATCH');
   }
@@ -69,7 +72,40 @@ async function validateReceiver(attempt, token) {
   }
 }
 
+function ordersConfig(attempt) {
+  const config = orders.settings(attempt.tenant_id, 'saas');
+  if (!config || config.fingerprint !== attempt.credential_fingerprint || config.seller !== attempt.receiver_id) {
+    throw paymentError('PIX_RECONCILIATION_PENDING');
+  }
+  return config;
+}
+
+function ordersPaymentMatches(attempt, payment) {
+  return payment.external_reference === attempt.id && payment.currency_id === 'BRL' &&
+    String(payment.collector_id) === attempt.receiver_id && cents(payment.transaction_amount) === attempt.amount_cents;
+}
+
+async function verifyInvoiceReceiver(invoice, payment) {
+  if (orders.isOrderId(invoice.gateway_ref)) {
+    const attempt = await latestAttempt(invoice.id);
+    return attempt?.provider === orders.provider && attempt.tenant_id === invoice.tenant_id &&
+      attempt.gateway_ref === invoice.gateway_ref && ordersPaymentMatches(attempt, payment) && Boolean(ordersConfig(attempt));
+  }
+  const token = await require('./saasBillingService').getMasterAccessToken();
+  return Boolean(token && String(payment.collector_id) === await masterReceiver(token));
+}
+
 async function reconcile(attempt) {
+  if (attempt.provider === orders.provider) {
+    const config = ordersConfig(attempt);
+    let ref = attempt.gateway_ref;
+    if (!ref) {
+      const found = await orders.search(config, attempt);
+      if (found.length !== 1) throw paymentError('PIX_RECONCILIATION_PENDING');
+      ref = found[0].id;
+    }
+    return savePayment(attempt, await orders.get(config, ref, attempt.amount_cents, attempt.id));
+  }
   const token = await require('./saasBillingService').getMasterAccessToken();
   await validateReceiver(attempt, token);
   let payment;
@@ -167,31 +203,52 @@ async function applyProviderNotification(gatewayRef) {
     await require('./saasSettlementService').registrarEstorno(gatewayRef, payment);
   }
 }
+
+async function applyOrdersNotification(gatewayRef) {
+  await require('../config/securitySchema').ensureSecuritySchema(db);
+  const attempt = await db.getAsync('SELECT * FROM SaasPixAttempts WHERE provider=? AND gateway_ref=?', [orders.provider, gatewayRef]);
+  if (!attempt) throw httpError(503, 'Aguarde o registro da cobrança de teste.');
+  try { await reconcile(attempt); }
+  catch (error) {
+    const failure = await recordFailure(attempt, error);
+    if (failure.paymentCode !== 'PIX_MANUAL_SETTLEMENT_REVIEW') throw failure;
+  }
+}
+
 async function issue(invoice, token) {
   await require('../config/securitySchema').ensureSecuritySchema(db);
-  const receiver = await masterReceiver(token);
+  const legacyReceiver = token ? await masterReceiver(token) : null;
   const selected = await db.transaction(async () => {
     const existing = await db.getAsync("SELECT * FROM SaasPixAttempts WHERE invoice_id=? AND state IN ('creating','pending','unknown','paid')", [invoice.id]);
     if (existing) return { existing };
+    if (orders.isOrderId(invoice.gateway_ref)) throw paymentError('PIX_RECONCILIATION_PENDING');
     const legacy = Boolean(invoice.gateway_ref || await db.getAsync('SELECT 1 FROM SaasPixLegacyInvoices WHERE invoice_id=?', [invoice.id]));
+    const useOrders = !legacy && orders.enabledFor(invoice.tenant_id, 'saas');
+    const config = useOrders ? orders.settings(invoice.tenant_id, 'saas') : null;
+    if (useOrders && !config) throw paymentError('PIX_PROVIDER_REJECTED', { definitive: true });
+    if (!config && !token) throw paymentError('PIX_PROVIDER_UNAVAILABLE');
+    const receiver = config ? config.seller : legacyReceiver;
     const id = legacy ? 'saas-invoice-' + invoice.id + '-' + Math.round(invoice.valor * 100) : 'saas-pix-' + secret();
     // A legacy key is never rotated based on an ambiguous historical result.
     if (await db.getAsync('SELECT 1 FROM SaasPixAttempts WHERE id=?', [id])) throw paymentError('PIX_RECONCILIATION_PENDING');
-    const payload = { transaction_amount: invoice.valor / 100,
+    const payload = config ? orders.payload(id, invoice.valor) : { transaction_amount: invoice.valor / 100,
       description: `Mensalidade SaaS Arenix — Fatura #${invoice.id}`, payment_method_id: 'pix',
       external_reference: id, date_of_expiration: new Date(Date.now() + 86400000).toISOString(),
       payer: { email: invoice.arena_email || 'arena@arenix.com.br' },
       metadata: { fatura_saas_id: invoice.id, tenant_id: invoice.tenant_id, origem: 'saas_billing' } };
     const snapshot = pix.requestSnapshot(payload);
     await db.runAsync(`INSERT INTO SaasPixAttempts(id,invoice_id,tenant_id,amount_cents,receiver_id,credential_fingerprint,
-      gateway_ref,request_encrypted,request_hash,legacy,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [id, invoice.id, invoice.tenant_id, invoice.valor, receiver, hash(token), invoice.gateway_ref || null,
-      snapshot.encrypted, snapshot.hash, Number(legacy), Date.now(), Date.now()]);
-    return { attempt: await db.getAsync('SELECT * FROM SaasPixAttempts WHERE id=?', [id]), payload };
+      gateway_ref,request_encrypted,request_hash,legacy,created,updated,provider) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [id, invoice.id, invoice.tenant_id, invoice.valor, receiver, config ? config.fingerprint : hash(token), invoice.gateway_ref || null,
+      snapshot.encrypted, snapshot.hash, Number(legacy), Date.now(), Date.now(), config ? orders.provider : null]);
+    return { attempt: await db.getAsync('SELECT * FROM SaasPixAttempts WHERE id=?', [id]), payload, config };
   });
   if (selected.existing) {
-    if (selected.existing.amount_cents !== invoice.valor || selected.existing.tenant_id !== invoice.tenant_id ||
-        String(selected.existing.receiver_id) !== String(receiver)) {
+    if (selected.existing.amount_cents !== invoice.valor || selected.existing.tenant_id !== invoice.tenant_id) {
+      throw normalizePaymentError(paymentError('PIX_RECONCILIATION_PENDING'), selected.existing.id);
+    }
+    if (selected.existing.provider === orders.provider) ordersConfig(selected.existing);
+    else if (!token || String(selected.existing.receiver_id) !== String(legacyReceiver)) {
       throw normalizePaymentError(paymentError('PIX_RECONCILIATION_PENDING'), selected.existing.id);
     }
     const attempt = await consult(invoice.id);
@@ -206,10 +263,14 @@ async function issue(invoice, token) {
     } catch { /* Keep the conservative default for older diagnostics. */ }
     throw normalizePaymentError(paymentError(code), selected.existing.id);
   }
-  const { attempt, payload } = selected;
+  const { attempt, payload, config } = selected;
   try {
     let response;
     if (attempt.legacy) response = await reconcile(attempt);
+    else if (config) {
+      await orders.identify(config);
+      response = await savePayment(attempt, await orders.create(config, attempt.id, payload, attempt.amount_cents));
+    }
     else {
       const payment = await readPaymentResponse(await fetch('https://api.mercadopago.com/v1/payments', {
         method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', 'X-Idempotency-Key': attempt.id },
@@ -221,4 +282,5 @@ async function issue(invoice, token) {
     return { ...response, reutilizado: Boolean(attempt.legacy) };
   } catch (error) { throw await recordFailure(attempt, error); }
 }
-module.exports = { issue, consult, masterReceiver, savePayment, latestAttempt, nextConsult, pendingStates, prepareLegacyLookup, applyProviderNotification };
+module.exports = { issue, consult, masterReceiver, savePayment, latestAttempt, nextConsult, pendingStates, prepareLegacyLookup,
+  applyProviderNotification, applyOrdersNotification, verifyInvoiceReceiver };

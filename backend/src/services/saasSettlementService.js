@@ -45,13 +45,17 @@ async function registrarPagamentoManual(id, usuarioId, ip) {
 }
 
 async function registrarEstorno(gatewayRef, payment) {
-  const token = await require('./saasBillingService').getMasterAccessToken();
-  if (!token || String(payment.collector_id) !== await require('./saasPixService').masterReceiver(token)) {
+  const verifyReceiver = require('./saasPixService').verifyInvoiceReceiver;
+  const order = require('./mercadoPagoOrdersSandbox').isOrderId(gatewayRef);
+  if (!order && !await verifyReceiver({ gateway_ref: gatewayRef }, payment)) {
     throw httpError(400, 'Recebedor divergente do estorno.');
   }
   return db.transaction(async () => {
     const fatura = await db.getAsync('SELECT * FROM FaturasSaaS WHERE gateway_ref = ?', [gatewayRef]);
     if (!fatura) return;
+    if (order && !await verifyReceiver(fatura, payment)) {
+      throw httpError(400, 'Recebedor divergente do estorno.');
+    }
     if (String(payment.id) !== String(gatewayRef) || payment.currency_id !== 'BRL' ||
         cents(payment.transaction_amount) !== Number(fatura.valor) ||
         !['refunded', 'charged_back'].includes(payment.status)) {

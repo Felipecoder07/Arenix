@@ -6,15 +6,22 @@ const provider = 'mercado_pago_orders_sandbox';
 const isOrderId = value => /^ORDTST[A-Z0-9]{12,60}$/.test(String(value ?? ''));
 const money = value => (value / 100).toFixed(2);
 
-function enabledFor(tenantId) {
+function settingsPrefix(scope) {
+  return scope === 'saas' ? 'MP_SAAS_ORDERS_SANDBOX_' : 'MP_ORDERS_SANDBOX_';
+}
+
+function enabledFor(tenantId, scope) {
   if (!['development', 'test'].includes(process.env.NODE_ENV)) return false;
-  const tenant = process.env.MP_ORDERS_SANDBOX_TENANT;
+  const tenant = process.env[settingsPrefix(scope) + 'TENANT'];
   return /^[1-9]\d*$/.test(tenant || '') && (tenantId === undefined || String(tenantId) === tenant);
 }
 
-function settings(tenantId) {
-  if (!enabledFor(tenantId)) return null;
-  const { MP_ORDERS_SANDBOX_TOKEN: token, MP_ORDERS_SANDBOX_SELLER: seller, MP_ORDERS_SANDBOX_WEBHOOK_SECRET: secret } = process.env;
+function settings(tenantId, scope) {
+  if (!enabledFor(tenantId, scope)) return null;
+  const prefix = settingsPrefix(scope);
+  const token = process.env[prefix + 'TOKEN'];
+  const seller = process.env[prefix + 'SELLER'];
+  const secret = process.env[prefix + 'WEBHOOK_SECRET'];
   if (!/^APP_USR-[\w-]+$/.test(token || '') || !/^\d+$/.test(seller || '')) return null;
   return { token, seller, secret, fingerprint: hash(token) };
 }
@@ -67,7 +74,8 @@ function normalize(order, { amount, reference, seller, id }) {
   const status = order.status === 'refunded' ? 'refunded' : approved ? 'approved'
     : ['canceled', 'expired'].includes(order.status) || expired ? 'cancelled'
     : order.status === 'failed' ? 'rejected' : 'pending';
-  return { id: order.id, paymentId: payment.id, status, status_detail: expired ? 'expired' : order.status_detail,
+  return { id: order.id, paymentId: payment.id, external_reference: reference, currency_id: 'BRL', collector_id: seller,
+    status, status_detail: expired ? 'expired' : order.status_detail,
     transaction_amount: amount / 100, transaction_amount_refunded: refundedCents / 100,
     date_of_expiration: payment.date_of_expiration,
     point_of_interaction: { transaction_data: payment.payment_method },

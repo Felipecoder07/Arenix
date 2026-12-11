@@ -20,6 +20,9 @@ async function migratePixDiagnostics(db) {
   if (!saasColumns.some(column => column.name === 'provider_status')) {
     await db.runAsync('ALTER TABLE SaasPixAttempts ADD COLUMN provider_status TEXT');
   }
+  if (!saasColumns.some(column => column.name === 'provider')) {
+    await db.runAsync('ALTER TABLE SaasPixAttempts ADD COLUMN provider TEXT');
+  }
   await db.runAsync(`CREATE UNIQUE INDEX IF NOT EXISTS one_open_saas_pix ON SaasPixAttempts(invoice_id)
     WHERE state IN ('creating','pending','unknown','paid')`);
   // Retain knowledge of invoices that may have been submitted using the old key.

@@ -335,7 +335,8 @@ router.post('/faturas/:id/simular-pagamento', async (req, res) => {
 });
 
 async function verificarStatusMercadoPagoAoVivo(fatura) {
-  if (fatura.status === 'Paga' || !fatura.gateway_ref) return null;
+  if (fatura.status === 'Paga' || !fatura.gateway_ref ||
+      require('../services/mercadoPagoOrdersSandbox').isOrderId(fatura.gateway_ref)) return null;
   try {
     const token = await saasBillingService.getMasterAccessToken();
     if (token) {

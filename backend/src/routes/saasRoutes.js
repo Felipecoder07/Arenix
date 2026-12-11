@@ -5,6 +5,7 @@ const { verifyToken, verifySuperAdmin } = require('../middlewares/auth');
 
 // Webhook público do Mercado Pago para mensalidades do SaaS (sem autenticação JWT)
 router.post('/webhook-pagamento', saasController.handleSaaSWebhook);
+router.post('/webhook-pagamento/orders', require('../middlewares/rateLimiter').webhookLimiter, saasController.handleSaaSOrdersWebhook);
 
 router.use(verifyToken);
 router.use(verifySuperAdmin);

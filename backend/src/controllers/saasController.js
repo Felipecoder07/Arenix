@@ -395,6 +395,20 @@ const handleSaaSWebhook=async(req,res)=>{
  }catch(e){res.sendStatus(e.status||503);}
 };
 
+const handleSaaSOrdersWebhook = async (req, res) => {
+  const orders = require('../services/mercadoPagoOrdersSandbox');
+  const config = orders.settings(undefined, 'saas');
+  if (!config?.secret) return res.sendStatus(404);
+  const id = String(req.query['data.id'] || req.body?.data?.id || '');
+  if (!orders.isOrderId(id) || req.body?.live_mode === true ||
+      !require('../utils/mpWebhook').matchesWebhookSignature(req, config.secret)) return res.sendStatus(403);
+  if (req.body?.type !== 'order' && req.query.type !== 'order') return res.sendStatus(200);
+  try {
+    await require('../services/saasPixService').applyOrdersNotification(id);
+    return res.sendStatus(200);
+  } catch (error) { return res.sendStatus(error.status || 503); }
+};
+
 const invoiceReconciliation = consult => async (req, res) => {
   try {
     res.json(await require('../services/saasReconciliationService').detail(req.params.id, consult));
@@ -858,5 +872,5 @@ module.exports = {
   getUsuariosSaaS, toggleUsuarioStatus, resetUsuarioPassword, getUsuarioAcessos,
   getComunicadosSaaS, createComunicadoSaaS, deleteComunicadoSaaS,
   getConfiguracoesSaaS, updateConfiguracoesSaaS,
-  triggerAutoBlockCron, handleSaaSWebhook
+  triggerAutoBlockCron, handleSaaSWebhook, handleSaaSOrdersWebhook
 };

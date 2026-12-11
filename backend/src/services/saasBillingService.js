@@ -78,7 +78,9 @@ const gerarPixFaturaSaaS = async (faturaId) => {
 
   // Online QR reuse must honor the recorded attempt, amount and receiving account.
   const token = await getMasterAccessToken();
-  if (token) return require('./saasPixService').issue(fatura, token);
+  if (token || require('./mercadoPagoOrdersSandbox').enabledFor(fatura.tenant_id, 'saas')) {
+    return require('./saasPixService').issue(fatura, token);
+  }
   if (!simulationAllowed()) throw require('../utils/paymentProviderError').paymentError('PIX_PROVIDER_REJECTED');
   if (fatura.gateway_ref && !String(fatura.gateway_ref).startsWith('SIM_SAAS_')) {
     throw require('../utils/paymentProviderError').paymentError('PIX_RECONCILIATION_PENDING');
@@ -183,11 +185,12 @@ const liquidarFaturaSaaS = async (gatewayRef, payment) => db.transaction(async (
   }
 
   const valorCentavos = faturaValorCentavos(fatura.valor);
-  if (!payment && !simulationAllowed()) throw httpError(403,'Confirmacao do provedor obrigatoria.');
+  if (!payment && (!simulationAllowed() || require('./mercadoPagoOrdersSandbox').isOrderId(gatewayRef))) {
+    throw httpError(403,'Confirmacao do provedor obrigatoria.');
+  }
   if(payment && (String(payment.id)!==String(gatewayRef) || payment.status!=='approved' || payment.currency_id!=='BRL' || cents(payment.transaction_amount)!==valorCentavos)) throw httpError(400,'Pagamento divergente da fatura.');
   if (payment) {
-    const token = await getMasterAccessToken();
-    if (!token || String(payment.collector_id) !== await require('./saasPixService').masterReceiver(token)) {
+    if (!await require('./saasPixService').verifyInvoiceReceiver(fatura, payment)) {
       throw httpError(400, 'Recebedor divergente da fatura.');
     }
   }
