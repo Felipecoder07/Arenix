@@ -6,6 +6,8 @@
 
 **Incidente de R$ 30 mil.** Erro de exibição corrigido. O débito original segue sem confirmação e a busca fica suspensa até surgir o comprovante Pix do pagador ou um registro que identifique a transação original. Com essa referência, comparar o valor debitado com a reserva e os lançamentos ou estornos no caixa do Arenix.
 
+**Orçamento atual de R$ 0.** A homologação continua no Arenix local, com banco isolado e o endereço HTTPS gratuito do ngrok para os webhooks de teste. O agente e os receptores locais estavam ativos na verificação, e `/api/health` pelo túnel retornou `404`, conforme o filtro de teste. O túnel depende deste computador e dos processos ligados. A validação de produção em um destino com persistência segue pendente. [Plano gratuito do ngrok](https://ngrok.com/docs/pricing-limits/free-plan-limits) · [Limites do Render gratuito](https://render.com/docs/free)
+
 ## Retomada após a pausa
 
 Abra a branch `simulacao-final`. Para o Pix Orders de reserva, estão comprovados a aprovação, a entrega do webhook assinado pelo Mercado Pago, o crédito único após reenvio, o estorno e a retirada do QR no vencimento, com saldo zero na cobrança vencida. Os ensaios usaram o ambiente de teste do provedor e bancos isolados.
