@@ -16,6 +16,8 @@ O navegador usa Edge no Windows e Chromium instalado pelo Playwright nos demais 
 
 ## Mapa dos fluxos
 
+O [mapa funcional do Arenix](../docs/qualidade/MAPA_FLUXOS.md) detalha as jornadas por perfil, as evidências e as verificações que dependem do ambiente de destino.
+
 | Fluxo | Comportamento verificado localmente | Evidência direta |
 | --- | --- | --- |
 | `cadastro` | Abertura e fechamento do cadastro comercial, links legais, seleção de plano, criação atômica, login após cadastro, convite e ativação após reenvio. | [Cadastro API](../backend/tests/public_arena_signup.test.js) · [Checkout](../frontend/tests/PublicArenaSignup.test.tsx) · [Navegador](../backend/tests/master_final_browser.test.js) |

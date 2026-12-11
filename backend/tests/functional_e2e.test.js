@@ -1,11 +1,12 @@
 const http = require('node:http');
+const fs = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { chromium } = require('playwright');
 const request = require('supertest');
 const fixture = require('./helpers/securityFixture.cjs');
 const { db } = fixture;
-vi.spyOn(require('../src/services/emailService'), 'sendEmail').mockResolvedValue(true);
+const sendEmail = vi.spyOn(require('../src/services/emailService'), 'sendEmail').mockResolvedValue(true);
 
 const sites = [];
 const useBuiltSites = process.env.ARENIX_E2E_BUILDS === '1';
@@ -119,6 +120,29 @@ it('mostra em reais o ticket, o saldo e o histórico de uma reserva de três hor
   expect(await profile.getByText(/R\$\s*30\.?000,00/).count()).toBe(0);
 }, 60000);
 
+it('exporta as reservas do período para CSV pelo painel do gestor', async () => {
+  const today = require('../src/utils/dateUtils').getTodayString('America/Sao_Paulo');
+  await db.runAsync('UPDATE Reservas SET data_reserva=? WHERE id=1', [today]);
+
+  const origin = sites[0].origin;
+  await page.goto(origin + '/login');
+  await page.getByLabel('E-mail', { exact: true }).fill(`u${fixture.actors.admin}@example.test`);
+  await page.getByLabel('Senha', { exact: true }).fill(fixture.PASSWORD);
+  await page.getByRole('button', { name: 'Entrar', exact: true }).click();
+  await page.waitForURL('**/admin/dashboard');
+  await page.goto(origin + '/admin/relatorios?aba=reservas');
+  await page.getByRole('tabpanel').getByText('Owner', { exact: true }).waitFor();
+
+  const downloading = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Exportar relatório' }).click();
+  const download = await downloading;
+  expect(download.suggestedFilename()).toMatch(/^relatorio_reservas_.*\.csv$/);
+  const csv = await fs.readFile(await download.path(), 'utf8');
+  expect(csv).toContain('"Data";"ID";"Cliente";"Quadra";"Horário";"Valor";"Status";"Pagamento";"Operador"');
+  expect(csv).toMatch(/^.*;"#1";"Owner";"[^"]+";"10:00-11:00";"100\.00";"Pendente";"Pendente";.*$/m);
+  expect(csv).not.toContain('Foreign');
+}, 60000);
+
 it('exibe o Pix por chave de R$ 300 na Agenda e só lança 30000 centavos após a conferência', async () => {
   const today = require('../src/utils/dateUtils').getTodayString('America/Sao_Paulo');
   const tomorrow = new Date(`${today}T12:00:00Z`);
@@ -173,6 +197,34 @@ async function athleteLogin(url = sites.at(-1).origin + '/arena/arena-a') {
   await page.getByRole('button', { name: 'Entrar e Continuar' }).click();
   await page.getByRole('button', { name: 'Entrar e Continuar' }).waitFor({ state: 'hidden' });
 }
+
+it('recupera o acesso do atleta com o código do e-mail e entra com a nova senha', async () => {
+  sendEmail.mockClear();
+  const email = `u${fixture.actors.owner}@example.test`;
+  const newPassword = 'NewAthleteFixture#2026';
+  await page.goto(sites.at(-1).origin + '/arena/arena-a');
+  await page.getByRole('button', { name: 'Entrar', exact: true }).click();
+  await page.getByRole('button', { name: 'Esqueceu a senha?' }).click();
+  await page.getByPlaceholder('seu@email.com').fill(email);
+  await page.getByRole('button', { name: 'Enviar Código de Recuperação' }).click();
+  await page.getByRole('heading', { name: 'Redefinir nova senha' }).waitFor();
+
+  const [recipient, subject, message] = sendEmail.mock.lastCall;
+  expect(recipient).toBe(email);
+  expect(subject).toBe('Recuperação de acesso');
+  const code = message.match(/\b\d{6}\b/)?.[0];
+  expect(code).toBeDefined();
+  await page.getByPlaceholder('Código de 6 dígitos').fill(code);
+  await page.getByPlaceholder('Nova Senha (mín. 8 caracteres)').fill(newPassword);
+  await page.getByRole('button', { name: 'Redefinir Senha e Entrar' }).click();
+  await page.getByText(/Senha redefinida com sucesso/).waitFor();
+  await page.getByPlaceholder('Sua Senha (mín. 8 caracteres)').fill(newPassword);
+  const loggingIn = page.waitForResponse(response => response.request().method() === 'POST'
+    && response.url().endsWith('/api/public/tenant/arena-a/login'));
+  await page.getByRole('button', { name: 'Entrar e Continuar' }).click();
+  expect((await loggingIn).status()).toBe(200);
+  await page.getByRole('button', { name: 'Entrar e Continuar' }).waitFor({ state: 'hidden' });
+}, 60000);
 
 async function athleteCheckout(url) {
   await athleteLogin(url);
