@@ -70,7 +70,9 @@ it('a publicly registered administrator is refused by every mounted master opera
   expect(response.status).toBe(200);
   const pairs=response.headers['set-cookie'].map(value=>value.split(';')[0]);
   const session={cookie:pairs.join('; '),csrf:pairs.find(value=>value.startsWith('cm_csrf=')).split('=')[1]};
-  const routes=require('../src/routes/saasRoutes').stack.filter(layer=>layer.route && layer.route.path!=='/webhook-pagamento');
+  const providerWebhooks = new Set(['/webhook-pagamento', '/webhook-pagamento/orders']);
+  const routes = require('../src/routes/saasRoutes').stack
+    .filter(layer => layer.route && !providerWebhooks.has(layer.route.path));
   expect(routes.length).toBeGreaterThan(20);
   for(const {route} of routes) for(const method of Object.keys(route.methods)) {
     const url='/api/saas'+route.path.replace(':id','1').replace(':key','mp_master_access_token');

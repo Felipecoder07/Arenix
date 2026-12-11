@@ -8,6 +8,13 @@
 
 **Orçamento atual de R$ 0.** A homologação continua no Arenix local, com banco isolado e o endereço HTTPS gratuito do ngrok para os webhooks de teste. O agente e os receptores locais estavam ativos na verificação, e `/api/health` pelo túnel retornou `404`, conforme o filtro de teste. O túnel depende deste computador e dos processos ligados. A validação de produção em um destino com persistência segue pendente. [Plano gratuito do ngrok](https://ngrok.com/docs/pricing-limits/free-plan-limits) · [Limites do Render gratuito](https://render.com/docs/free)
 
+### Verificações locais do piloto
+
+- **Jornadas e permissões.** Passaram 11 testes de navegador cobrindo Master, gestor e atleta, incluindo convite, acesso, reserva, agenda e os fluxos de pagamento com o provedor simulado. A recuperação e as permissões do Master também passaram na rodada direcionada de 54 testes, junto com o webhook Orders da mensalidade.
+- **Persistência e recuperação.** Após iniciar o serviço isolado duas vezes com os mesmos diretórios, a conta Master e a imagem continuaram acessíveis. Os quatro testes de operação passaram, incluindo restauração em outra instância, integridade do SQLite, leitura de um segredo cifrado e recuperação do upload com dados sintéticos.
+- **Regressão e publicação local.** Passaram 660 testes no backend, 186 no painel e 37 no portal. O teste de autorização do Master foi atualizado para distinguir os dois receptores de webhook, que têm cobertura própria. Os dois frontends passaram em tipos, lint e build, e o teste pós-build serviu o painel, o link da arena e os ativos pela mesma origem.
+- **Validação no destino.** Repetir as jornadas e conferir os links de convite e recuperação por SMTP no endereço definitivo. Validar também a cópia externa e a restauração com os volumes e as chaves do destino, além dos webhooks e credenciais de produção.
+
 ## Retomada após a pausa
 
 Abra a branch `simulacao-final`. Para o Pix Orders de reserva, estão comprovados a aprovação, a entrega do webhook assinado pelo Mercado Pago, o crédito único após reenvio, o estorno e a retirada do QR no vencimento, com saldo zero na cobrança vencida. Os ensaios usaram o ambiente de teste do provedor e bancos isolados.
