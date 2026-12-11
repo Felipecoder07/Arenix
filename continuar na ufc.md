@@ -1,5 +1,11 @@
 # Continuar na UFC — Arenix
 
+## Encerramento da homologação Pix
+
+**Homologação encerrada em 11/12/2026 na branch `simulacao-final`.** Reserva e mensalidade passaram de ponta a ponta no ambiente de teste do Mercado Pago. A reserva teve aprovação por webhook assinado, crédito único após reenvio, estorno e expiração do QR. A mensalidade teve baixa e renovação únicas após reenvio. A validação de regressão registrou 157 testes em 10 suítes.
+
+**Incidente de R$ 30 mil.** Erro de exibição corrigido. O débito original segue sem confirmação e a busca fica suspensa até surgir o comprovante Pix do pagador ou um registro que identifique a transação original. Com essa referência, comparar o valor debitado com a reserva e os lançamentos ou estornos no caixa do Arenix.
+
 ## Retomada após a pausa
 
 Abra a branch `simulacao-final`. Para o Pix Orders de reserva, estão comprovados a aprovação, a entrega do webhook assinado pelo Mercado Pago, o crédito único após reenvio, o estorno e a retirada do QR no vencimento, com saldo zero na cobrança vencida. Os ensaios usaram o ambiente de teste do provedor e bancos isolados.
@@ -114,8 +120,9 @@ O workspace original em `C:\Users\felip\Downloads\Arenix-main` estava sem `.git`
 - [x] Incorporar as alterações ao repositório oficial em uma versão identificável e confirmar a CI no mesmo commit.
 - [ ] **Preparar a homologação restrita.** Definir hospedagem, domínio HTTPS e responsável. Conferir acesso ao painel, ao link do atleta e às rotas de API e uploads. Carregar a configuração privada no serviço e executar `npm run check:local -- --service-env` no ambiente preparado. [Checklist de implantação](docs/operacao/DEPLOYMENT_CHECKLIST.md)
 - [ ] **Validar dados e recuperação.** Conferir persistência do SQLite e dos uploads após reinício. Fazer backup e ensaiar restauração em instância isolada com os volumes do destino e as chaves correspondentes. Verificar alertas de saúde, filas, cron, espaço e backups. Separar dados de simulação de receitas e contratos reais. [Procedimento de backup e restauração](docs/operacao/DEPLOYMENT_CHECKLIST.md#execução-e-ensaio-do-backup-sqlite)
-- [ ] **Homologar Pix de reserva e mensalidade no Mercado Pago.** Usar contas e credenciais autorizadas. Conferir OAuth, conta recebedora, webhooks e valor em cada etapa. Exercitar aprovação, entrega repetida, expiração, retomada e estorno. Conferir o crédito no caixa e, para mensalidade, a atualização única da vigência. Confirmar a situação da credencial antiga mencionada no checklist e revogá-la se ainda estiver ativa. [Provedores e homologação](docs/operacao/DEPLOYMENT_CHECKLIST.md#provedores-e-homologação)
-- [ ] **Conciliar a transação original.** Localizar a cobrança pelo identificador. Comparar valor da reserva, valor recebido no provedor e lançamentos ou estornos no Arenix. Registrar se a diferença ficou restrita à exibição ou afetou o pagamento. Em Pix por chave, se houver perda de resposta na baixa manual, conferir novamente o extrato e o caixa antes de outra confirmação. [Plano da correção](docs/planejamento/PLANO_CORRECAO_VALORES_CLIENTES_E_PIX.md)
+- [x] **Homologar Pix de reserva e mensalidade no Mercado Pago.** Ensaios de ponta a ponta concluídos no ambiente de teste. Evidências no [encerramento da homologação Pix](#encerramento-da-homologação-pix).
+- [ ] **Verificar a credencial antiga antes da liberação.** Confirmar a situação da credencial citada no checklist e revogá-la se ainda estiver ativa. [Checklist de implantação](docs/operacao/DEPLOYMENT_CHECKLIST.md)
+- [ ] **Conciliar a transação original quando houver uma referência.** Comparar valor da reserva, valor recebido no provedor e lançamentos ou estornos no Arenix. Registrar se a diferença ficou restrita à exibição ou afetou o pagamento. Em Pix por chave, se houver perda de resposta na baixa manual, conferir novamente o extrato e o caixa antes de outra confirmação. [Plano da correção](docs/planejamento/PLANO_CORRECAO_VALORES_CLIENTES_E_PIX.md)
 - [ ] **Conferir as jornadas no domínio final.** Testar login e permissões de Master, gestor e atleta, o link da arena, reserva, pagamentos e atualização da Agenda. Verificar a entrega e os links de convite e recuperação por e-mail. Validar login Google se esse recurso estiver habilitado. [Roteiro de homologação](docs/qualidade/HOMOLOGACAO.md#fluxos-e-integrações)
 - [ ] **Registrar a aprovação do destino.** Guardar o commit, data, ambiente, responsável e evidências. Após a aprovação, liberar o piloto por convite. Manter o cadastro público fechado até publicar e conferir os Termos de Uso e a Política de Privacidade. [Registro de prontidão](docs/planejamento/ARENIX_PRONTIDAO_PRODUCAO.md)
 
