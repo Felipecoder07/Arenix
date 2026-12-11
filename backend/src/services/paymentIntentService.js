@@ -2,6 +2,7 @@ const db=require('../config/database');
 const {ensureSecuritySchema}=require('../config/securitySchema');
 const {httpError,secret}=require('../utils/security');
 const {paymentError,normalizePaymentError}=require('../utils/paymentProviderError');
+const { isOrderId } = require('./mercadoPagoOrdersSandbox');
 function cachedResponse(intent) {
   if (!intent?.response_json || intent.state !== 'pending') return null;
   let response;
@@ -26,7 +27,7 @@ function validatedPixResponse(intent, balance) {
 
   const expiry = Math.min(Date.parse(intent.expires_at || response.expira_em),
     Date.parse(response.expira_em || intent.expires_at));
-  if (!/^\d+$/.test(response.gateway_ref) || !(expiry > Date.now())) return null;
+  if ((!/^\d+$/.test(response.gateway_ref) && !isOrderId(response.gateway_ref)) || !(expiry > Date.now())) return null;
   return { ...response, expira_em: new Date(expiry).toISOString(), manual_confirmation: false, valor_total: amount / 100 };
 }
 
@@ -132,7 +133,7 @@ async function consultPix(reservationId, tenantId) {
   try {
     const gateway = require('./gatewayService');
     if (!intent.gateway_ref) await gateway.reconciliarPagamentoSemReferencia(intent.id);
-    else if (/^\d+$/.test(intent.gateway_ref)) {
+    else if (/^\d+$/.test(intent.gateway_ref) || isOrderId(intent.gateway_ref)) {
       const context = await gateway.resolverContextoWebhookMercadoPago(intent.gateway_ref);
       if (context) await gateway.liquidarWebhookMercadoPago(intent.gateway_ref, context);
     }

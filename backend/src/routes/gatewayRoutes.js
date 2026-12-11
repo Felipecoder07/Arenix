@@ -14,6 +14,7 @@ const {
   validateAndConsumeOAuthCode
 } = require('../utils/oauthState');
 const { criarCobrancaPix, criarCobrancaCartao, criarCobrancaMaquineta, processarLiquidacao, consultarContaGateway, resolverContextoWebhookMercadoPago, liquidarWebhookMercadoPago } = require('../services/gatewayService');
+const ordersSandbox = require('../services/mercadoPagoOrdersSandbox');
 
 // Criar cobrança para uma reserva (Pix, Cartão ou Maquineta)
 async function validarReservaECalcularValorCobrar(reserva_id, user, valorParam) {
@@ -262,6 +263,24 @@ router.post('/maquineta', verifyToken, requireGatewayManager, async (req, res) =
 
 
 // Webhook oficial (Chamado pelo Mercado Pago ou provedor configurado)
+router.post('/webhook/orders', require('../middlewares/rateLimiter').webhookLimiter, async (req, res) => {
+  const config = ordersSandbox.settings();
+  if (!config?.secret) return res.sendStatus(404);
+  const orderId = String(req.query['data.id'] || req.body?.data?.id || '');
+  if (!ordersSandbox.isOrderId(orderId) || req.body?.live_mode === true ||
+      !require('../utils/mpWebhook').matchesWebhookSignature(req, config.secret)) return res.sendStatus(403);
+  if (req.body?.type !== 'order' && req.query.type !== 'order') return res.sendStatus(200);
+  try {
+    const context = await resolverContextoWebhookMercadoPago(orderId);
+    if (!context?.orderConfig) return res.sendStatus(503);
+    await liquidarWebhookMercadoPago(orderId, context);
+    return res.sendStatus(200);
+  } catch (error) {
+    logger.warn('[Webhook Orders Sandbox]', error);
+    return res.sendStatus(503);
+  }
+});
+
 router.post('/webhook', require('../middlewares/rateLimiter').webhookLimiter, async (req, res) => {
   try {
     if(!await require('../utils/mpWebhook').validateWebhook(req)) return res.status(403).json({error:'Assinatura invalida.'});
@@ -270,7 +289,7 @@ router.post('/webhook', require('../middlewares/rateLimiter').webhookLimiter, as
 
     if (isPaymentEvent) {
       const paymentId = String(data ? data.id : (req.query.id || req.body.id || ''));
-      if (paymentId) {
+      if (paymentId && !ordersSandbox.isOrderId(paymentId)) {
         const context = await resolverContextoWebhookMercadoPago(paymentId);
         await liquidarWebhookMercadoPago(paymentId, context);
       }

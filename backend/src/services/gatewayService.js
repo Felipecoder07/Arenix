@@ -5,6 +5,7 @@ const { sendEmail } = require('./emailService');
 const crypto = require("node:crypto");
 const { readPaymentResponse, paymentError } = require('../utils/paymentProviderError');
 const pixPayment = require('../utils/pixPayment');
+const orders = require('./mercadoPagoOrdersSandbox');
 
 const processarLiquidacao = require('./paymentLedgerService').settle;
 
@@ -26,7 +27,43 @@ const obterTokenGatewayArena = async (tenant_id) => {
 
 const { gerarPixEMV } = require('../utils/pixPayload');
 
+async function storeOrder(intentId, reservationId, amount, payment) {
+  let pix = { gateway_ref: payment.id, status: payment.status };
+  try { pix = { ...pix, ...pixPayment.pixResponse(payment) }; } catch (error) {
+    if (error.paymentCode !== 'PIX_RECONCILIATION_PENDING') throw error;
+  }
+  await db.transaction(async () => {
+    const intent = await db.getAsync('SELECT gateway_ref, state FROM PaymentIntents WHERE id=? AND provider=?', [intentId, orders.provider]);
+    if (!intent || (intent.gateway_ref && intent.gateway_ref !== payment.id)) throw paymentError('PIX_PROVIDER_INVALID_RESPONSE');
+    await db.runAsync(`INSERT OR IGNORE INTO TransacoesGateway(reserva_id,gateway_ref,valor,status,metodo)
+      VALUES(?,?,?,'Pendente','Pix')`, [reservationId, payment.id, amount]);
+    const transaction = await db.getAsync('SELECT reserva_id,valor FROM TransacoesGateway WHERE gateway_ref=?', [payment.id]);
+    if (Number(transaction?.reserva_id) !== Number(reservationId) || Number(transaction?.valor) !== amount) {
+      throw paymentError('PIX_PROVIDER_INVALID_RESPONSE');
+    }
+    await db.runAsync(`UPDATE PaymentIntents SET gateway_ref=?, response_json=?, expires_at=?, state='pending', updated=?
+      WHERE id=? AND state IN ('creating','unknown','pending')`, [payment.id, JSON.stringify(pix), pix.expira_em || null, Date.now(), intentId]);
+  });
+  return pix;
+}
+
 const criarCobrancaPixRaw = async (reserva_id, valor, tenant_id, intentKey, { requireProvider = false } = {}) => {
+  if (orders.enabledFor(tenant_id)) {
+    const orderConfig = orders.settings(tenant_id);
+    if (!orderConfig) throw paymentError('PIX_PROVIDER_REJECTED', { definitive: true });
+    try {
+      const payload = orders.payload(intentKey, valor);
+      const snapshot = pixPayment.requestSnapshot(payload);
+      const marked = await db.runAsync(`UPDATE PaymentIntents SET provider=?, receiver_id=?, credential_fingerprint=?, request_encrypted=?, request_hash=?
+        WHERE id=? AND state='creating'`, [orders.provider, orderConfig.seller, orderConfig.fingerprint, snapshot.encrypted, snapshot.hash, intentKey]);
+      if (!marked.changes) throw paymentError('PIX_RECONCILIATION_PENDING');
+      await orders.identify(orderConfig);
+      const order = await orders.create(orderConfig, intentKey, payload, valor);
+      const pix = await storeOrder(intentKey, reserva_id, valor, order);
+      if (order.status !== 'pending') await applyProviderPayment(order.id, order, { valor });
+      return pix;
+    } catch (error) { throw require('../utils/paymentProviderError').normalizePaymentError(error, intentKey); }
+  }
   const token = await obterTokenGatewayArena(tenant_id);
 
   // Sem token = verificar se a arena possui chave Pix cadastrada para gerar QR Code direto
@@ -252,7 +289,7 @@ const criarCobrancaMaquinetaRaw = async (reserva_id, valor, tenant_id, intentKey
 
 const estornarPagamentoPix=async(reserva_id,tenant_id,{targets}={})=>{
  const token=await obterTokenGatewayArena(tenant_id);
- if(!token) return {success:false,reason:'no_gateway_token'};
+ if(!token && !orders.settings(tenant_id)) return {success:false,reason:'no_gateway_token'};
  const {ensureSecuritySchema}=require('../config/securitySchema');await ensureSecuritySchema(db);
  const reservation=await db.getAsync('SELECT * FROM Reservas WHERE id=? AND tenant_id=?',[reserva_id,tenant_id]);
  if(!reservation) return {success:false,reason:'not_found'};
@@ -282,9 +319,9 @@ const estornarPagamentoPix=async(reserva_id,tenant_id,{targets}={})=>{
   if(selected.changed) return {success:false,reason:'balance_changed'};
   if(selected.done) continue;
   try{
-   const response=await fetch('https://api.mercadopago.com/v1/payments/'+encodeURIComponent(tx.gateway_ref)+'/refunds',{method:'POST',signal:AbortSignal.timeout(15000),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json','X-Idempotency-Key':selected.id},body:JSON.stringify({amount:selected.amount/100})});
-   const refund=await response.json();
-   if(!response.ok||refund.status!=='approved'||String(refund.payment_id)!==String(tx.gateway_ref)||require('../utils/security').cents(refund.amount)!==selected.amount) throw new Error('Refund unconfirmed');
+   const refund = orders.isOrderId(tx.gateway_ref)
+     ? await refundOrder(tx.gateway_ref, selected)
+     : await refundLegacyPayment(tx.gateway_ref, token, selected);
    await db.transaction(async()=>{
     await require('./paymentLedgerService').reverse(tx.gateway_ref,selected.total);
     await db.runAsync("UPDATE RefundIntents SET state='completed',response_json=? WHERE id=?",[JSON.stringify({id:refund.id,status:refund.status}),selected.id]);
@@ -296,6 +333,24 @@ const estornarPagamentoPix=async(reserva_id,tenant_id,{targets}={})=>{
  }
  return {success:true};
 };
+
+async function refundLegacyPayment(reference, token, selected) {
+  if (!token) throw new Error('Refund unconfirmed');
+  const response = await fetch('https://api.mercadopago.com/v1/payments/' + encodeURIComponent(reference) + '/refunds', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', 'X-Idempotency-Key': selected.id },
+    body: JSON.stringify({ amount: selected.amount / 100 }),
+  });
+  const refund = await response.json();
+  if (!response.ok || refund.status !== 'approved' || String(refund.payment_id) !== String(reference) ||
+      require('../utils/security').cents(refund.amount) !== selected.amount) throw new Error('Refund unconfirmed');
+  return refund;
+}
+
+async function refundOrder(reference, selected) {
+  const context = await resolverContextoWebhookMercadoPago(reference);
+  if (!context?.orderConfig || Number(context.valor) !== selected.total) throw new Error('Orders refund unconfirmed');
+  return orders.refund(context.orderConfig, reference, context.intent_id, selected);
+}
 
 const {withIntent}=require('./paymentIntentService');
 const criarCobrancaPix=(id,valor,tenant,options)=>withIntent('Pix',id,valor,tenant,key=>criarCobrancaPixRaw(id,valor,tenant,key,options));
@@ -328,18 +383,25 @@ async function resolverContextoWebhookMercadoPago(paymentId) {
            a.gateway_access_token, a.gateway_user_id,
            i.id AS intent_id, i.amount_cents AS intent_amount_cents,
            i.tenant_id AS intent_tenant_id, i.reserva_id AS intent_reserva_id,
-           i.state AS intent_state, i.receiver_id AS intent_receiver, i.credential_fingerprint
+           i.state AS intent_state, i.receiver_id AS intent_receiver, i.credential_fingerprint, i.provider AS intent_provider
     FROM TransacoesGateway t
     JOIN Reservas r ON r.id = t.reserva_id
     JOIN Arenas a ON a.id = r.tenant_id
     LEFT JOIN PaymentIntents i ON i.gateway_ref = t.gateway_ref
     WHERE t.gateway_ref = ?
   `, [paymentId]);
-  if (!tx?.gateway_access_token?.trim() || !tx.intent_id ||
+  if (!tx?.intent_id ||
       Number(tx.intent_amount_cents) !== Number(tx.valor) ||
       Number(tx.intent_tenant_id) !== Number(tx.tenant_id) ||
       Number(tx.intent_reserva_id) !== Number(tx.reserva_id)) return null;
 
+  if (orders.isOrderId(paymentId)) {
+    const orderConfig = orders.settings(tx.tenant_id);
+    if (tx.intent_provider !== orders.provider || !orderConfig || tx.intent_receiver !== orderConfig.seller ||
+        tx.credential_fingerprint !== orderConfig.fingerprint) return null;
+    return { ...tx, orderConfig };
+  }
+  if (tx.intent_provider || !tx.gateway_access_token?.trim()) return null;
   const token = require('../utils/security').decrypt(tx.gateway_access_token.trim());
   if (tx.credential_fingerprint && tx.credential_fingerprint !== require('../utils/security').hash(token)) return null;
   if (tx.intent_receiver && tx.gateway_user_id && String(tx.intent_receiver) !== String(tx.gateway_user_id)) return null;
@@ -365,7 +427,18 @@ async function reconciliarPagamentoSemReferencia(intentId) {
       AND i.state IN ('creating','pending','unknown')
       AND (i.gateway_ref IS NULL OR TRIM(i.gateway_ref) = '')
   `, [intentId]);
-  if (!intent?.gateway_access_token?.trim()) return { state: 'blocked' };
+  if (!intent) return { state: 'blocked' };
+  if (intent.provider === orders.provider) {
+    const config = orders.settings(intent.tenant_id);
+    if (!config || config.fingerprint !== intent.credential_fingerprint || config.seller !== intent.receiver_id) return { state: 'blocked' };
+    const found = await orders.search(config, intent);
+    if (!found.length) return { state: 'pending' };
+    if (found.length !== 1 || !orders.isOrderId(found[0].id)) return { state: 'blocked' };
+    const payment = await orders.get(config, found[0].id, intent.amount_cents, intent.id);
+    await storeOrder(intent.id, intent.reserva_id, intent.amount_cents, payment);
+    return applyProviderPayment(payment.id, payment, { valor: intent.amount_cents });
+  }
+  if (!intent.gateway_access_token?.trim()) return { state: 'blocked' };
 
   const token = require('../utils/security').decrypt(intent.gateway_access_token.trim());
   if (intent.credential_fingerprint && intent.credential_fingerprint !== require('../utils/security').hash(token)) return { state: 'blocked' };
@@ -435,6 +508,10 @@ function matchesPayment(payment, paymentId, context) {
 async function liquidarWebhookMercadoPago(paymentId, context) {
   if (!context || !paymentId) return { state: 'blocked' };
   const safePaymentId = String(paymentId).trim();
+  if (orders.isOrderId(safePaymentId) && context.orderConfig) {
+    const order = await orders.get(context.orderConfig, safePaymentId, Number(context.valor), context.intent_id);
+    return applyProviderPayment(safePaymentId, order, context);
+  }
   if (!/^\d+$/.test(safePaymentId)) return { state: 'blocked' };
   const encodedPaymentId = encodeURIComponent(safePaymentId);
 
@@ -451,7 +528,10 @@ async function liquidarWebhookMercadoPago(paymentId, context) {
     logger.warn('[Gateway Webhook] Pagamento consultado diverge da transação/intenção; crédito bloqueado.');
     return { state: 'blocked' };
   }
+  return applyProviderPayment(safePaymentId, mpData, context);
+}
 
+async function applyProviderPayment(safePaymentId, mpData, context) {
   if (['refunded','charged_back'].includes(mpData.status) || Number(mpData.transaction_amount_refunded) > 0) {
     const refundedAmount = Number(mpData.transaction_amount_refunded) > 0
       ? require('../utils/security').cents(mpData.transaction_amount_refunded)
@@ -510,6 +590,13 @@ async function reconciliarEstornoMercadoPago(refundIntentId) {
   if (!intent) return { state: 'ignored' };
 
   const safePaymentId = String(intent.gateway_ref || '').trim();
+  if (orders.isOrderId(safePaymentId)) {
+    const credit = await db.getAsync('SELECT amount_cents FROM GatewayCredits WHERE gateway_ref=?', [safePaymentId]);
+    if (!credit) return { state: 'blocked' };
+    const selected = { id: intent.id, amount: intent.amount_cents, total: credit.amount_cents };
+    const payment = await refundOrder(safePaymentId, selected);
+    return applyProviderPayment(safePaymentId, payment, { valor: selected.total });
+  }
   if (!/^\d+$/.test(safePaymentId)) return { state: 'blocked' };
   const context = await resolverContextoWebhookMercadoPago(safePaymentId);
   if (!context) return { state: 'blocked' };

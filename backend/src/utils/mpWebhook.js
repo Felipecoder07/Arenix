@@ -6,6 +6,9 @@ async function validateWebhook(req) {
     if(!production() && process.env.NODE_ENV==='test') return true;
     throw httpError(503, 'Segredo do webhook Mercado Pago não configurado.');
   }
+  return matchesWebhookSignature(req, secret);
+}
+function matchesWebhookSignature(req, secret) {
   const parts=Object.fromEntries(String(req.headers['x-signature']||'').split(',').map(p=>p.trim().split('=')));
   const id=String(req.query['data.id']||req.body?.data?.id||req.query.id||req.body?.id||'').toLowerCase();
   const requestId=req.headers['x-request-id'];
@@ -16,4 +19,4 @@ async function validateWebhook(req) {
   const expected=crypto.createHmac('sha256',secret).update(`id:${id};request-id:${requestId};ts:${parts.ts};`).digest();
   return crypto.timingSafeEqual(expected,Buffer.from(parts.v1,'hex'));
 }
-module.exports={validateWebhook};
+module.exports={validateWebhook,matchesWebhookSignature};

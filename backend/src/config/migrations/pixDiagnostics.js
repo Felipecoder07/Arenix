@@ -2,7 +2,7 @@
 async function migratePixDiagnostics(db) {
   const columns = await db.allAsync('PRAGMA table_info(PaymentIntents)');
   for (const [name, type] of Object.entries({
-    diagnostic_json: 'TEXT', receiver_id: 'TEXT', credential_fingerprint: 'TEXT',
+    diagnostic_json: 'TEXT', receiver_id: 'TEXT', credential_fingerprint: 'TEXT', provider: 'TEXT',
     request_encrypted: 'TEXT', request_hash: 'TEXT', expires_at: 'TEXT',
     reconcile_count: 'INTEGER NOT NULL DEFAULT 0', last_reconciled: 'INTEGER', next_reconcile: 'INTEGER',
   })) {
