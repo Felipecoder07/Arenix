@@ -76,7 +76,8 @@ export function ArenaActivityNotifications({ onActivity }: { onActivity: (cursor
         if (controller.signal.aborted) return;
         cursor = data.cursor;
         if (data.events.length) {
-          const latestPayment = data.events.filter(activity => activity.kind === 'payment').at(-1);
+          const payments = data.events.filter(activity => activity.kind === 'payment');
+          const latestPayment = payments[payments.length - 1];
           if (latestPayment) setLatestPaymentId(latestPayment.id);
           setNotices(previous => [...previous, ...data.events]);
           onActivity(data.cursor);
