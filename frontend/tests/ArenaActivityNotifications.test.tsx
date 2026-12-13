@@ -21,6 +21,7 @@ it('mantém o Pix mais recente visível até o gestor fechar o aviso', async () 
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(screen.getByRole('link', { name: /Pix confirmado/ })).toBeVisible();
     expect(screen.getByRole('link', { name: /Nova reserva/ })).toBeVisible();
+    expect(screen.getByLabelText('Avisos de reservas e pagamentos')).toHaveClass('bottom-4', 'right-4');
     await act(async () => { await vi.advanceTimersByTimeAsync(25000); });
     expect(screen.getByRole('link', { name: /Pix confirmado/ })).toBeVisible();
     expect(screen.queryByRole('link', { name: /Nova reserva/ })).not.toBeInTheDocument();

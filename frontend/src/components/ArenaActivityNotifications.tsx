@@ -102,7 +102,7 @@ export function ArenaActivityNotifications({ onActivity }: { onActivity: (cursor
   const orderedNotices = latestPayment ? [latestPayment, ...notices.filter(notice => notice.id !== latestPaymentId)] : notices;
   return (
     <ToastLayer>
-      <div aria-label="Avisos de reservas e pagamentos" className="fixed right-4 top-4 flex w-[22rem] flex-col gap-2">
+      <div aria-label="Avisos de reservas e pagamentos" className="fixed bottom-4 right-4 flex w-[22rem] flex-col-reverse gap-2">
         {orderedNotices.slice(0, 3).map(activity => <ActivityToast key={activity.id} activity={activity}
           dismiss={dismiss} keepVisible={activity.id === latestPaymentId} />)}
       </div>
