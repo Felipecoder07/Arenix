@@ -1,6 +1,6 @@
 # Avisos de reservas e pagamentos no painel da arena
 
-O aviso aparece no canto superior direito de qualquer tela do painel da arena. Ele informa a quadra, a data e o horário, sem interromper o trabalho do gestor. O aviso pode ser fechado e leva à reserva na Agenda quando selecionado.
+O aviso aparece no canto superior direito de qualquer tela do painel da arena. Ele informa a quadra, a data e o horário, sem interromper o trabalho do gestor. O pagamento mais recente tem destaque verde e fica visível até o gestor fechar o aviso, abrir a reserva ou receber um novo pagamento. Os outros avisos desaparecem automaticamente e também levam à reserva na Agenda quando selecionados.
 
 | Evento | O que aparece | Quando acontece |
 | --- | --- | --- |
