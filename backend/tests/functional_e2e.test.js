@@ -187,6 +187,13 @@ it('exibe o Pix por chave de R$ 300 na Agenda e só lança 30000 centavos após 
   expect(payment.status()).toBe(201);
   expect(payment.request().postDataJSON()).toEqual({ reserva_id: id, metodo: 'Pix', valor: 300 });
   expect(await db.allAsync('SELECT valor, metodo FROM Pagamentos WHERE reserva_id=?', [id])).toEqual([{ valor: 30000, metodo: 'Pix' }]);
+  const activity = await context.request.get(sites[0].origin + '/api/reservas/atividade?apos=0');
+  expect(activity.ok()).toBe(true);
+  const { events } = await activity.json();
+  expect(events.filter(event => event.reserva_id === id)).toMatchObject([
+    { kind: 'booking' },
+    { kind: 'payment', amount_cents: 30000, method: 'Pix' },
+  ]);
 }, 60000);
 
 async function athleteLogin(url = sites.at(-1).origin + '/arena/arena-a') {
@@ -352,7 +359,7 @@ it('visitante conclui checkout sem conta e recebe acesso restrito somente ao gru
   expect((await db.getAsync('SELECT status FROM Reservas WHERE id=?', [booking.id])).status).toBe('Cancelamento pendente');
 }, 60000);
 
-it('vai do link compartilhado pelo gestor à confirmação do Pix na Agenda, com um único crédito', async () => {
+it('vai do link compartilhado pelo gestor aos avisos e à confirmação do Pix na Agenda sem recarregar', async () => {
   const { provider, approve } = await enablePixGateway();
   const panelOrigin = sites[0].origin;
   const portalOrigin = sites.at(-1).origin;
@@ -367,7 +374,9 @@ it('vai do link compartilhado pelo gestor à confirmação do Pix na Agenda, com
     await agenda.getByLabel('Senha', { exact: true }).fill(fixture.PASSWORD);
     await agenda.getByRole('button', { name: 'Entrar', exact: true }).click();
     await agenda.waitForURL('**/admin/dashboard');
+    const activityReady = agenda.waitForResponse(response => response.url() === panelOrigin + '/api/reservas/atividade');
     await agenda.goto(panelOrigin + '/admin/reservas');
+    expect((await activityReady).ok()).toBe(true);
     await agenda.getByRole('button', { name: 'Portal do Cliente', exact: true }).click();
     await agenda.getByRole('button', { name: 'Copiar', exact: true }).click();
     await agenda.getByRole('button', { name: 'Copiado!', exact: true }).waitFor();
@@ -378,17 +387,39 @@ it('vai do link compartilhado pelo gestor à confirmação do Pix na Agenda, com
     if (!useBuiltSites) expectedOrigin.port = '5176';
     expect(sharedUrl.origin).toBe(expectedOrigin.origin);
 
+    const dashboard = await staff.newPage();
+    const dashboardReady = dashboard.waitForResponse(response => response.url() === panelOrigin + '/api/reservas/atividade');
+    await dashboard.goto(panelOrigin + '/admin/dashboard');
+    expect((await dashboardReady).ok()).toBe(true);
     const url = useBuiltSites ? sharedUrl.href : new URL(sharedUrl.pathname, portalOrigin).href;
-    const id = await confirmAthletePix({ provider, approve, tenantUrl, url });
+    const notices = agenda.getByLabel('Avisos de reservas e pagamentos');
+    const baseline = await staff.request.get(panelOrigin + '/api/reservas/atividade');
+    const { cursor } = await baseline.json();
+    const documentLoads = [];
+    agenda.on('domcontentloaded', () => documentLoads.push(agenda.url()));
+    const id = await confirmAthletePix({ provider, approve, tenantUrl, url, beforeApproval: async reservationId => {
+      await dashboard.bringToFront();
+      await dashboard.getByLabel('Avisos de reservas e pagamentos').getByRole('link', { name: /^Nova reserva/ }).waitFor();
+      expect(new URL(dashboard.url()).pathname).toBe('/admin/dashboard');
+      await agenda.bringToFront();
+      const notice = notices.getByRole('link', { name: /^Nova reserva/ });
+      await notice.waitFor();
+      expect(await notice.count()).toBe(1);
+      await notice.click();
+      const details = agenda.locator('.modal-overlay.open');
+      await details.getByRole('heading', { name: `Reserva #${reservationId}` }).waitFor();
+      await details.getByText('Pendente', { exact: true }).waitFor();
+    } });
 
-    await agenda.reload();
+    await agenda.bringToFront();
+    const paymentNotice = notices.getByRole('link', { name: /^Pix confirmado/ });
+    await paymentNotice.waitFor();
+    expect(await paymentNotice.count()).toBe(1);
+    await paymentNotice.getByText(/R\$\s*100,00/).waitFor();
+    const details = agenda.locator('.modal-overlay.open');
+    await details.getByText('Pago', { exact: true }).waitFor();
     const { data_reserva } = await db.getAsync('SELECT data_reserva FROM Reservas WHERE id=?', [id]);
-    const gradeResponse = agenda.waitForResponse(response => {
-      const url = new URL(response.url());
-      return url.pathname === '/api/reservas/grade' && url.searchParams.get('data_inicio') === data_reserva;
-    });
-    await agenda.getByTitle('Próximo dia').click();
-    const response = await gradeResponse;
+    const response = await staff.request.get(`${panelOrigin}/api/reservas/grade?data=${data_reserva}`);
     expect(response.status()).toBe(200);
     const { reservas } = await response.json();
     const booking = reservas.find(item => item.id === id);
@@ -396,12 +427,23 @@ it('vai do link compartilhado pelo gestor à confirmação do Pix na Agenda, com
     const nextBooking = agenda.getByRole('region', { name: 'Próxima reserva' });
     await nextBooking.getByText(/^08:00 · /).waitFor();
     await nextBooking.getByText(`${booking.cliente_nome} · pago`, { exact: true }).waitFor();
+    expect(documentLoads).toEqual([]);
+    const activity = await staff.request.get(`${panelOrigin}/api/reservas/atividade?apos=${cursor}`);
+    expect(await activity.json()).toMatchObject({ events: [
+      { kind: 'booking', reserva_id: id },
+      { kind: 'payment', reserva_id: id, amount_cents: 10000, method: 'Pix Online' },
+    ] });
+    const otherArena = await fixture.login(app, fixture.actors.otherManager);
+    const otherActivity = await fixture.auth(request(app).get(`/api/reservas/atividade?apos=${cursor}`), otherArena);
+    expect(otherActivity.status).toBe(200);
+    expect(otherActivity.body.events).toEqual([]);
+    expect((await context.request.get(`${portalOrigin}/api/reservas/atividade?apos=${cursor}`)).status()).toBe(403);
   } finally {
     await staff.close();
   }
 }, 150000);
 
-async function confirmAthletePix({ provider, approve, tenantUrl, url }) {
+async function confirmAthletePix({ provider, approve, tenantUrl, url, beforeApproval }) {
   // Pause polling so the webhook has to settle the payment before the browser sees it.
   const pollRoute = '**/status-reserva/**';
   await page.route(pollRoute, route => route.abort());
@@ -419,6 +461,7 @@ async function confirmAthletePix({ provider, approve, tenantUrl, url }) {
   expect((await fixture.signedWebhook(app, 991, { secret: 'fixture-invalid-signature' })).status).toBe(403);
   expect(await db.getAsync('SELECT amount_cents FROM GatewayCredits WHERE gateway_ref=?', [result.gateway_ref])).toBeUndefined();
 
+  await beforeApproval(id);
   approve();
   expect((await fixture.signedWebhook(app, 991)).status).toBe(200);
   expect(await db.getAsync('SELECT status, status_pagamento FROM Reservas WHERE id=?', [id]))

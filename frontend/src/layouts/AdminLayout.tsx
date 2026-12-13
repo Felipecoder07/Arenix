@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { AdminTopbar } from '../components/AdminTopbar';
 import { AdminSidebar } from '../components/AdminSidebar';
+import { ArenaActivityNotifications } from '../components/ArenaActivityNotifications';
 import { Megaphone, X, Wrench } from 'lucide-react';
 
 export function AdminLayout() {
@@ -19,6 +20,7 @@ export function AdminLayout() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [alerts, setAlerts] = useState<Announcement[]>([]);
   const [maintenance, setMaintenance] = useState<{ active: boolean; message: string } | null>(null);
+  const [activityCursor, setActivityCursor] = useState(0);
 
   useEffect(() => {
     // 1. Verifica estado de manutenção global
@@ -67,6 +69,7 @@ export function AdminLayout() {
 
   return (
     <div className="h-screen bg-[#F7F2EA] flex relative overflow-hidden font-sans">
+      <ArenaActivityNotifications onActivity={setActivityCursor} />
       {/* Glow Verde Dashboard */}
       <div
         className="pointer-events-none absolute right-[100px] top-0 w-[440px] h-[240px] rounded-full [background-image:radial-gradient(ellipse_50%_50%_at_50%_50%,_#c9ff3b38_0%,_#c9ff3b00_100%)] bg-no-repeat bg-[length:100%_100%] z-0"
@@ -122,7 +125,7 @@ export function AdminLayout() {
           ))}
 
           <main className="flex-1 w-full pb-8">
-            <Outlet context={{ onToggleSidebar: () => setMobileOpen(!mobileOpen) }} />
+            <Outlet context={{ onToggleSidebar: () => setMobileOpen(!mobileOpen), activityCursor }} />
           </main>
         </div>
       </div>

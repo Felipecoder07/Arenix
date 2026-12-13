@@ -31,6 +31,17 @@ function ensureSecuritySchema(db = require('./database')) {
       )`,
       `CREATE INDEX IF NOT EXISTS comunicado_tentativas_destinatario ON ComunicadoTentativas(comunicado_id, email, id)`,
       `CREATE TABLE IF NOT EXISTS BookingContacts (grupo_id TEXT PRIMARY KEY, tenant_id INTEGER NOT NULL, nome TEXT NOT NULL, telefone TEXT, email TEXT, cpf TEXT)`,
+      `CREATE TABLE IF NOT EXISTS ArenaActivity (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id INTEGER NOT NULL,
+        reserva_id INTEGER NOT NULL REFERENCES Reservas(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('booking', 'payment')),
+        source_key TEXT NOT NULL,
+        amount_cents INTEGER,
+        method TEXT,
+        UNIQUE (tenant_id, kind, source_key)
+      )`,
+      `CREATE INDEX IF NOT EXISTS arena_activity_tenant_cursor ON ArenaActivity (tenant_id, id)`,
       `CREATE TABLE IF NOT EXISTS BookingCancellations (reserva_id INTEGER PRIMARY KEY, reason TEXT NOT NULL, created INTEGER NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS GuestAccess (token_hash TEXT PRIMARY KEY, tenant_id INTEGER NOT NULL, grupo_id TEXT NOT NULL, expires INTEGER NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS PaymentIntents (id TEXT PRIMARY KEY, tenant_id INTEGER NOT NULL, reserva_id INTEGER NOT NULL, scope TEXT NOT NULL, method TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK(amount_cents > 0), state TEXT NOT NULL DEFAULT 'creating', gateway_ref TEXT, response_json TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL)`,

@@ -5,7 +5,7 @@ import { useRefundQuote } from '../../hooks/useRefundQuote';
 import { usePixRecovery } from '../../hooks/usePixRecovery';
 import { RefundNotice } from '../../components/RefundNotice';
 import { useCallback, useState, useEffect, useMemo, useRef } from 'react';
-import { useOutletContext } from 'react-router-dom';
+import { useOutletContext, useSearchParams } from 'react-router-dom';
 import {
   CreditCard,
   ChevronLeft,
@@ -298,8 +298,13 @@ export const AdminGradeSlot: React.FC<AdminGradeSlotProps> = ({
 
 export function AdminReservas() {
   const pixRecovery = usePixRecovery();
-  const outletContext = useOutletContext<{ onToggleSidebar?: () => void }>() || {};
-  const onToggleSidebar = outletContext.onToggleSidebar;
+  const { onToggleSidebar, activityCursor } = useOutletContext<{ onToggleSidebar?: () => void; activityCursor?: number }>() || {};
+  const [searchParams, setSearchParams] = useSearchParams();
+  const dateParam = searchParams.get('data') || '';
+  const parsedDate = new Date(`${dateParam}T00:00:00Z`);
+  const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(dateParam) && Number.isFinite(parsedDate.getTime())
+    && parsedDate.toISOString().slice(0, 10) === dateParam ? dateParam : '';
+  const requestedReservation = Number(searchParams.get('reserva'));
 
   const { arenaName, clientPortalUrl } = useArenaPortal();
   const gradeInterval = safeStorage.getItem('grade_interval') === '30' ? 30 : 60;
@@ -363,7 +368,8 @@ export function AdminReservas() {
   const [grade, setGrade] = useState<GradeData | null>(null);
   const [loading, setLoading] = useState(true);
   const [gradeError, setGradeError] = useState('');
-  const gradeRequest = useRef(0);
+  const gradeRequest = useRef<AbortController | null>(null);
+  const lastActivity = useRef(activityCursor);
   const [agendaNow, setAgendaNow] = useState(() => new Date());
   useEffect(() => {
     const timer = setInterval(() => setAgendaNow(new Date()), 60000);
@@ -513,10 +519,14 @@ export function AdminReservas() {
     setTimeout(() => setToast(null), 4000);
   };
 
-  const fetchGrade = useCallback(async () => {
-    const requestId = ++gradeRequest.current;
-    setLoading(true);
-    setGradeError('');
+  const fetchGrade = useCallback(async (background = false) => {
+    gradeRequest.current?.abort();
+    const request = new AbortController();
+    gradeRequest.current = request;
+    if (!background) {
+      setLoading(true);
+      setGradeError('');
+    }
     let start = selectedDate;
     let end = selectedDate;
 
@@ -528,20 +538,29 @@ export function AdminReservas() {
 
     try {
       const res = await fetch(`/api/reservas/grade?data_inicio=${start}&data_fim=${end}`, {
-        headers: {},
+        signal: request.signal,
+        cache: 'no-store',
       });
       if (!res.ok) throw new Error('Falha ao carregar agenda.');
       const json = await res.json();
-      if (requestId === gradeRequest.current) setGrade(json);
+      if (gradeRequest.current === request && !request.signal.aborted) {
+        setGrade(json);
+        setGradeError('');
+        return true;
+      }
     } catch (err) {
-      console.error('Erro ao buscar grade:', err);
-      if (requestId === gradeRequest.current) {
+      if (!background && gradeRequest.current === request && !request.signal.aborted) {
+        console.error('Erro ao buscar grade:', err);
         setGrade(null);
         setGradeError('Não foi possível carregar a agenda. Tente novamente.');
       }
     } finally {
-      if (requestId === gradeRequest.current) setLoading(false);
+      if (gradeRequest.current === request) {
+        gradeRequest.current = null;
+        setLoading(false);
+      }
     }
+    return false;
   }, [selectedDate, scope]);
 
   useEffect(() => {
@@ -603,10 +622,63 @@ export function AdminReservas() {
   }, []);
 
   useEffect(() => {
-    fetchGrade();
+    void fetchGrade();
     setNrData(selectedDate);
     setBqData(selectedDate);
+    return () => {
+      gradeRequest.current?.abort();
+      gradeRequest.current = null;
+    };
   }, [selectedDate, scope, filterQuadraId, fetchGrade]);
+
+  useEffect(() => {
+    if (activityCursor === lastActivity.current) return;
+    let active = true;
+    let timer: number | undefined;
+    const refresh = async () => {
+      if (!gradeRequest.current && await fetchGrade(true)) {
+        if (active) lastActivity.current = activityCursor;
+        return;
+      }
+      if (active) timer = window.setTimeout(refresh, 5000);
+    };
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [activityCursor, fetchGrade]);
+
+  useEffect(() => {
+    if (!requestedDate || !Number.isSafeInteger(requestedReservation) || requestedReservation < 1) return;
+    setScope('diaria');
+    setFilterQuadraId('');
+    setSelectedDate(requestedDate);
+  }, [requestedDate, requestedReservation]);
+
+  useEffect(() => {
+    if (loading || scope !== 'diaria' || selectedDate !== requestedDate) return;
+    const reservation = grade?.reservas.find(item => item.id === requestedReservation && item.data_reserva === requestedDate);
+    if (!reservation) return;
+    setSelectedReserva(reservation);
+    setActiveModal('detalhe-reserva');
+    setSearchParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete('data');
+      next.delete('reserva');
+      return next;
+    }, { replace: true });
+  }, [grade, loading, requestedDate, requestedReservation, scope, selectedDate, setSearchParams]);
+
+  useEffect(() => {
+    if (activeModal !== 'detalhe-reserva') return;
+    setSelectedReserva(previous => {
+      const current = grade?.reservas.find(item => item.id === previous?.id);
+      return current && previous && (current.status !== previous.status || current.status_pagamento !== previous.status_pagamento
+        || current.valor_pago !== previous.valor_pago || current.valor_total !== previous.valor_total)
+        ? { ...previous, ...current } : previous;
+    });
+  }, [activeModal, grade]);
 
   useEffect(() => {
     const ativas = quadras.filter((q) => q.status === 'Ativa');
@@ -1368,7 +1440,7 @@ export function AdminReservas() {
     if (loading) {
       return <div className="p-8 text-center text-[#4F5550] text-sm">Carregando grade de quadras...</div>;
     }
-    if (gradeError) return <div role="alert" className="p-8 text-center text-sm">{gradeError} <button type="button" onClick={fetchGrade}>Recarregar agenda</button></div>;
+    if (gradeError) return <div role="alert" className="p-8 text-center text-sm">{gradeError} <button type="button" onClick={() => void fetchGrade()}>Recarregar agenda</button></div>;
     if (!grade || !grade.quadras || grade.quadras.length === 0) {
       return <div className="p-8 text-center text-[#4F5550] text-sm">Nenhuma quadra cadastrada ou ativa.</div>;
     }

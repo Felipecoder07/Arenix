@@ -5,6 +5,7 @@ const {getTodayString,getLocalTimeString}=require('../utils/dateUtils');
 const {cents,httpError}=require('../utils/security');
 const {recompute}=require('../services/paymentLedgerService');
 const {manualMethod}=require('../services/manualPaymentService');
+const { recordActivity } = require('../services/arenaActivityService');
 const safe=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){res.status(e.status||500).json({error: require('../utils/security').publicError(e, 'Falha na operacao financeira.')})}};
 const registrarPagamento=safe(async(req,res)=>{
  const amount=cents(req.body.valor),method=manualMethod(req.body.metodo),tenant=req.user.tenant_id,id=req.body.reserva_id;
@@ -15,6 +16,7 @@ const registrarPagamento=safe(async(req,res)=>{
   const paid=await db.getAsync('SELECT COALESCE(SUM(valor),0) AS total FROM Pagamentos WHERE reserva_id=?',[id]);
   if(amount>r.valor_total-paid.total) throw httpError(400,'Valor acima do saldo devedor.');
   const inserted=await db.runAsync('INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por) VALUES(?,?,?,?)',[id,amount,method,req.user.id]);
+  await recordActivity({ tenantId: tenant, reservationId: id, kind: 'payment', sourceKey: `manual:${inserted.lastID}`, amount, method });
   return {pagamento_id:inserted.lastID,...await recompute(id)};
  });
  logAuditEvent(req.user.id,'Pagamento manual','Reserva: '+id+', valor: '+amount,req.ip);

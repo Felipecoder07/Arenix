@@ -1,6 +1,7 @@
 const db=require('../config/database');
 const {ensureSecuritySchema}=require('../config/securitySchema');
 const {cents,httpError}=require('../utils/security');
+const { recordActivity } = require('./arenaActivityService');
 async function recompute(reservationId) {
   const row=await db.getAsync('SELECT r.*,COALESCE((SELECT SUM(p.valor) FROM Pagamentos p WHERE p.reserva_id=r.id),0) AS paid FROM Reservas r WHERE id=?',[reservationId]);
   if(!row) throw httpError(404,'Reserva não encontrada.');
@@ -65,13 +66,13 @@ async function settle(gatewayRef,payload={}) {
     await db.runAsync("UPDATE TransacoesGateway SET status='Pago',atualizado_em=CURRENT_TIMESTAMP WHERE id=?",[tx.id]);
     await db.runAsync("UPDATE PaymentIntents SET state='paid',updated=? WHERE gateway_ref=?",[Date.now(),gatewayRef]);
     let left=amount;
+    const method=tx.metodo==='Cartao'?'Cartão de Crédito Online':tx.metodo==='Maquineta'?'Cartão (Maquineta)':'Pix Online';
     for(const r of reservations) {
       if(r.status==='Cancelada') await db.runAsync('INSERT OR IGNORE INTO BookingCancellations(reserva_id,reason,created) VALUES(?,?,?)',[r.id,'Pagamento após cancelamento',Date.now()]);
       const paid=await db.getAsync('SELECT COALESCE(SUM(valor),0) AS total FROM Pagamentos WHERE reserva_id=?',[r.id]);
       const allocation=Math.min(left,Math.max(0,r.valor_total-paid.total));
       if(allocation>0) {
         await db.runAsync('INSERT INTO PaymentAllocations(gateway_ref,reserva_id,amount_cents) VALUES(?,?,?)',[gatewayRef,r.id,allocation]);
-        const method=tx.metodo==='Cartao'?'Cartão de Crédito Online':tx.metodo==='Maquineta'?'Cartão (Maquineta)':'Pix Online';
         await db.runAsync('INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por) VALUES(?,?,?,NULL)',[r.id,allocation,method]);
         left-=allocation;
       }
@@ -83,6 +84,8 @@ async function settle(gatewayRef,payload={}) {
     }
     await db.runAsync("UPDATE TransacoesGateway SET status='Pago',atualizado_em=CURRENT_TIMESTAMP WHERE id=?",[tx.id]);
     await db.runAsync("UPDATE PaymentIntents SET state='paid',updated=? WHERE gateway_ref=?",[Date.now(),gatewayRef]);
+    if (amount > 0) await recordActivity({ tenantId: reserva.tenant_id, reservationId: reserva.id,
+      kind: 'payment', sourceKey: `gateway:${gatewayRef}`, amount, method });
     return {status:'success',reserva_id:tx.reserva_id};
   });
 }
