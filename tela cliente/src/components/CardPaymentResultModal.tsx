@@ -22,7 +22,7 @@ export default function CardPaymentResultModal({ slug, reservationId, initialSta
         const data = await response.json();
         if (!active) return;
         if (data.status_pagamento === 'Pago') setStatus('approved');
-        else if (['Cancelado', 'Expirado'].includes(data.status_pagamento) || data.status === 'Cancelada') setStatus('rejected');
+        else if (data.card_payment_state === 'failed' || ['Cancelado', 'Expirado'].includes(data.status_pagamento) || data.status === 'Cancelada') setStatus('rejected');
       } catch { /* Keep the pending message while the connection recovers. */ }
     };
     void check();
@@ -41,7 +41,7 @@ export default function CardPaymentResultModal({ slug, reservationId, initialSta
           {approved ? 'Pagamento confirmado' : rejected ? 'Pagamento não aprovado' : 'Pagamento em processamento'}
         </h2>
         <p className="mt-2 text-sm text-muted">
-          {approved ? 'Sua reserva está confirmada.' : rejected ? 'A cobrança foi recusada. Você pode fazer uma nova reserva e escolher outra forma de pagamento.' : 'Estamos aguardando a confirmação do Mercado Pago. Esta tela será atualizada automaticamente.'}
+          {approved ? 'Sua reserva está confirmada.' : rejected ? 'A cobrança não foi concluída. Consulte suas reservas para escolher como continuar.' : 'Estamos aguardando a confirmação do Mercado Pago. Acompanhe a reserva antes de tentar pagar novamente.'}
         </p>
         <button onClick={onClose} className="tap mt-5 w-full rounded-2xl bg-available-text px-4 text-sm font-bold text-white">
           {approved || rejected ? 'Fechar' : 'Continuar acompanhando depois'}

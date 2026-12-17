@@ -21,4 +21,5 @@ export const ADMIN_NAV_ITEMS: NavItem[] = [
   { id: 'assinatura', path: '/admin/assinatura', label: 'Assinatura', icon: CreditCard },
   { id: 'auditoria', path: '/admin/auditoria', label: 'Auditoria', icon: ShieldCheck },
   { id: 'configuracoes', path: '/admin/configuracoes', label: 'Configurações', icon: Settings },
+  { id: 'minha-conta', path: '/minha-conta', label: 'Minha conta', icon: Users },
 ];

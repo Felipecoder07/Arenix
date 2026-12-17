@@ -30,6 +30,7 @@ import { AdminAuditoria } from './screens/admin/AdminAuditoria';
 import { AdminConfiguracoesQuadras } from './screens/admin/AdminConfiguracoesQuadras';
 import { safeStorage } from './utils/safeStorage';
 import { SessionGuard, RoleRoute } from './components/SessionGuard';
+import { StaffAccount } from './screens/admin/StaffAccount';
 
 const subscriptionRoles = ['Administrador', 'Gerente'];
 
@@ -71,6 +72,9 @@ async function fetchAdminSession(): Promise<AdminSessionResult> {
   const roles = ['Administrador', 'Gerente', 'Recepcionista', 'Colaborador'];
   if (!roles.includes(user?.perfil)) {
     return { error: 'Acesso não permitido para este perfil' };
+  }
+  if (user.arena_encerramento && !user.titular_encerramento) {
+    return { blocked: { message: 'A operação desta arena foi encerrada.', canRegularize: false } };
   }
   if (user.arena_status === 0 && !subscriptionRoles.includes(user.perfil)) {
     return { blocked: { message: 'Peça à administração da arena para regularizar o acesso.', canRegularize: false } };
@@ -147,9 +151,15 @@ function AdminGuard({ children }: Readonly<{ children: React.ReactNode }>) {
     };
 
     const expired = () => { setIsAuth(false); navigate('/login', { replace: true }); };
+    const accountRemoved = (event: StorageEvent) => { if (event.key === 'cm:account-removed') expired(); };
     window.addEventListener('cm:session-expired', expired);
+    window.addEventListener('storage', accountRemoved);
     verifySession();
-    return () => { active = false; window.removeEventListener('cm:session-expired', expired); };
+    return () => {
+      active = false;
+      window.removeEventListener('cm:session-expired', expired);
+      window.removeEventListener('storage', accountRemoved);
+    };
   }, [navigate]);
 
   if (checking) return <div className="flex min-h-screen items-center justify-center bg-cream text-charcoal">Verificando...</div>;
@@ -224,6 +234,7 @@ function App() {
       {/* Rotas Públicas Mockadas (Fase 2) */}
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<TenantLogin />} />
+      <Route path="/minha-conta" element={<StaffAccount />} />
       <Route path="/cadastro" element={<Checkout />} />
       <Route path="/master-login" element={<MasterLogin />} />
       <Route path="/esqueci-senha" element={<ForgotPassword />} />

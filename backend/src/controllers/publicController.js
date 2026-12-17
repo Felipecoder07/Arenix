@@ -423,6 +423,8 @@ const pagarReservaCartaoPublica = async (req, res) => {
     if (reservations.length !== ids.length || new Set(reservations.map(row=>row.grupo_id)).size !== 1) return res.status(404).json({ error: 'Reservas não encontradas.' });
     const first = reservations[0];
     if (!first.grupo_id || reservations.some(row=>row.grupo_id!==first.grupo_id)) return res.status(409).json({ error: 'Grupo de reservas inválido.' });
+    const group = await db.getAsync('SELECT COUNT(*) AS total FROM Reservas WHERE tenant_id=? AND grupo_id=?', [arena.id, first.grupo_id]);
+    if (group.total !== reservations.length) return res.status(409).json({ error: 'Inclua todos os horários da reserva no pagamento.' });
     const total = reservations.reduce((sum,row)=>sum+Number(row.valor_total),0);
     if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ error: 'Valor de pagamento inválido.' });
     const payment = await criarCobrancaCartao(first.id,total,{
@@ -432,10 +434,7 @@ const pagarReservaCartaoPublica = async (req, res) => {
       installments: Number(card.installments),
       email: card.cardholderEmail.trim().toLowerCase(),
       identification: { type: card.identificationType, number: card.identificationNumber }
-    },arena.id);
-    if (['rejected','cancelled'].includes(payment.status)) {
-      await require('../services/bookingCancellationService').requestCancellation(ids,{tenantId:arena.id,onlyUnpaid:true,reason:'Pagamento com cartão recusado'});
-    }
+    },arena.id,{ publicCheckout: true });
     return res.json({ payment_status: payment.status, gateway_ref: payment.gateway_ref });
   } catch (err) {
     logger.error('[Public Controller Error] pagarReservaCartaoPublica:', err);
@@ -494,10 +493,13 @@ const getStatusReservaPublica = async (req, res) => {
 
     const grupoParcial = reserva.status_pagamento === 'Pago' && reserva.grupo_id &&
       (await pixBalanceCents(reserva)) !== 0;
+    const card = await db.getAsync(`SELECT state FROM PaymentIntents WHERE tenant_id=? AND scope=? AND method='Cartao'
+      ORDER BY created DESC, rowid DESC LIMIT 1`, [reserva.tenant_id, reserva.grupo_id || 'reservation:' + reserva.id]);
     res.json({
       reserva_id: reserva.id,
       status: reserva.status,
-      status_pagamento: grupoParcial ? 'Parcial' : reserva.status_pagamento
+      status_pagamento: grupoParcial ? 'Parcial' : reserva.status_pagamento,
+      card_payment_state: card?.state || null,
     });
   } catch (err) {
     logger.error('[Public Controller Error] getStatusReservaPublica:', err);
@@ -540,6 +542,9 @@ const getMinhasReservasAtleta = async (req, res) => {
               MIN(r.hora_inicio) as hora_inicio, MAX(r.hora_fim) as hora_fim, 
               SUM(r.valor_total)/100.0 as valor_total, COUNT(r.id) as total_horarios,
               c.cpf as cliente_cpf,
+              (SELECT i.state FROM PaymentIntents i WHERE i.tenant_id=r.tenant_id
+                AND i.scope=COALESCE(NULLIF(r.grupo_id,''),'reservation:' || r.id) AND i.method='Cartao'
+                ORDER BY i.created DESC,i.rowid DESC LIMIT 1) AS card_payment_state,
               CASE 
                 WHEN MAX(CASE WHEN r.status != 'Cancelada' THEN 1 ELSE 0 END) = 0 THEN 'Cancelada'
                 WHEN MAX(CASE WHEN r.status = 'Cancelamento pendente' THEN 1 ELSE 0 END) = 1 THEN 'Cancelamento pendente'
@@ -551,6 +556,21 @@ const getMinhasReservasAtleta = async (req, res) => {
                 WHEN MAX(CASE WHEN r.status = 'Cancelada' OR r.status_pagamento IN ('Estornado', 'Expirado', 'Cancelado (Pendente Estorno)', 'Desistência', 'Cancelado') THEN 1 ELSE 0 END) = 1 THEN MAX(r.status_pagamento)
                 ELSE 'Pendente'
               END as status_pagamento,
+              CASE
+                WHEN MIN(CASE WHEN r.status_pagamento = 'Estornado' THEN 1 ELSE 0 END) = 1 THEN 1
+                WHEN MIN(CASE
+                  WHEN r.status = 'Cancelada'
+                    AND r.status_pagamento NOT IN ('Cancelado (Pendente Estorno)', 'Conciliação pendente')
+                    AND COALESCE((SELECT SUM(pg.valor) FROM Pagamentos pg WHERE pg.reserva_id = r.id), 0) = 0
+                  THEN 1 ELSE 0 END) = 1
+                  AND MAX(CASE
+                    WHEN r.status_pagamento = 'Estornado' OR EXISTS (
+                      SELECT 1 FROM TransacoesGateway tx
+                      WHERE tx.reserva_id = r.id AND tx.status = 'Estornado'
+                    )
+                    THEN 1 ELSE 0 END) = 1
+                THEN 1 ELSE 0
+              END AS estorno_integral_confirmado,
               MAX(r.criado_em) as criado_em, r.codigo_validacao_cancelamento,
               tg.metodo as metodo_gateway, tg.status as status_gateway, tg.atualizado_em as data_gateway,
               p.metodo as metodo_pagamento, p.registrado_em as data_pagamento
@@ -588,6 +608,7 @@ const getMinhasReservasAtleta = async (req, res) => {
 
     const result = reservas.map(r => ({
       ...r,
+      estorno_integral_confirmado: Boolean(r.estorno_integral_confirmado),
       arena: {
         nome: arenaInfo?.nome || 'Arena',
         endereco: arenaInfo?.endereco || '',
@@ -613,7 +634,7 @@ async function resolverPixDados(reserva, arena, balance) {
   if (!balance) return PIX_REVIEW;
   const members = await scopeReservations(reserva);
   const savedCodes = new Set(members.map(row => row.pix_copia_cola).filter(code => code != null));
-  if (savedCodes.size > 1) return PIX_REVIEW;
+  if (savedCodes.size > 1 || (savedCodes.size && members.some(row => row.pix_checkout_mode === 'mercado_pago'))) return PIX_REVIEW;
   let [copiaCola] = savedCodes;
   if (!savedCodes.size) {
     const intent = await getPixIntent(reserva.id, arena.id);
@@ -638,6 +659,8 @@ async function resolverPixDados(reserva, arena, balance) {
     if (!arena.chave_pix?.trim()) return { errorConfig: true };
     copiaCola = gerarPixEMV({ chave: arena.chave_pix.trim(), nome: arena.titular_pix || arena.nome || 'Arena',
       cidade: arena.cidade_pix || 'SAO PAULO', valor: balance / 100, txid: `RES${members[0].id}` });
+    await db.runAsync(`UPDATE Reservas SET pix_checkout_mode='chave_pix',pix_copia_cola=? WHERE id IN (${placeholders})`,
+      [copiaCola, ...members.map(row => row.id)]);
   }
   const amount = lerValorPixEMVCentavos(copiaCola);
   if (amount === null || amount > balance || (!savedCodes.size && amount !== balance)) return PIX_REVIEW;
@@ -695,6 +718,10 @@ async function validarPixInicial(pix, tenantId, reservaId, amount, mode) {
 }
 
 async function respostaPixAtual(reserva, arena, balance) {
+  if (await db.getAsync(`SELECT 1 FROM PaymentIntents WHERE tenant_id=? AND scope=? AND method='Cartao'
+    AND state IN ('creating','pending','unknown')`, [reserva.tenant_id, reserva.grupo_id || 'reservation:' + reserva.id])) {
+    return { status: 409, body: { error: 'Pagamento no cartão em processamento. Aguarde a confirmação antes de pagar novamente.' } };
+  }
   const cancelled = pixCancellationResponse(reserva);
   if (cancelled) return cancelled;
   if (reserva.status_pagamento === 'Pago' && (!reserva.grupo_id || balance === 0)) {
@@ -797,22 +824,33 @@ const cancelarReservaAtleta = async (req,res) => {
   }catch(error){res.status(error.status||500).json({error:require('../utils/security').publicError(error)});}
 };
 
-// Exclusão Definitiva de Conta de Atleta (LGPD) — Requer Autenticação Estrita JWT
-const excluirContaAtleta = async(req,res)=>{
+const excluirContaAtleta = async (req, res) => {
+  const { httpError, publicError } = require('../utils/security');
+  const { logout } = require('../services/sessionService');
+  const privacy = require('../services/privacyDeletion');
   try {
-    const arena=await db.getAsync('SELECT id FROM Arenas WHERE slug=? AND status=1',[req.params.slug]);
-    if(!arena) return res.status(404).json({error:'Arena não encontrada.'});
-    const user=await db.getAsync('SELECT senha_hash FROM Usuarios WHERE id=?',[req.user.id]);
-    if(typeof req.body.senha!=='string'||!await require('bcrypt').compare(req.body.senha,user.senha_hash)) return res.status(403).json({error:'Confirme sua senha.'});
-    await db.transaction(async()=>{
-    const members=await db.allAsync('SELECT cliente_id,tenant_id FROM ClientMemberships WHERE usuario_id=? AND verified=1',[req.user.id]);
-    for(const m of members) await db.runAsync("UPDATE Clientes SET nome='Conta removida',email=NULL,telefone=NULL,cpf=NULL,avatar_url=NULL,ativo=0 WHERE id=? AND tenant_id=?",[m.cliente_id,m.tenant_id]);
-    await db.runAsync("UPDATE Usuarios SET ativo=0,nome='Conta removida',email=? WHERE id=?",['deleted-'+req.user.id+'@invalid.local',req.user.id]);
-    await require('../services/sessionService').revokeUser(req.user.id);
+    const userId = req.user.id;
+    const arena = await db.getAsync('SELECT id FROM Arenas WHERE slug=? AND status=1', [req.params.slug]);
+    if (!arena) throw httpError(404, 'Arena não encontrada.');
+    const { senha } = req.body ?? {};
+    const user = await db.getAsync('SELECT senha_hash FROM Usuarios WHERE id=? AND ativo=1', [userId]);
+    if (!user) throw httpError(401, 'Sessão expirada ou revogada.');
+    if (typeof senha !== 'string' || !senha || Buffer.byteLength(senha, 'utf8') > 72 ||
+        !await require('bcrypt').compare(senha, user.senha_hash)) {
+      throw httpError(403, 'Senha incorreta. Confirme sua senha atual.');
+    }
+
+    await db.transaction(async () => {
+      const current = await db.getAsync('SELECT 1 FROM Usuarios WHERE id=? AND ativo=1 AND senha_hash=?', [userId,user.senha_hash]);
+      if (!current) throw httpError(401, 'Sessão expirada ou revogada.');
+      await privacy.stage(userId);
     });
-    await require('../services/sessionService').logout(req,res);
-    res.json({success:true,message:'Conta desativada. Histórico financeiro preservado.'});
-  } catch(e){res.status(500).json({error:'Nao foi possivel excluir a conta.'});}
+    await privacy.complete(userId);
+    await logout(req, res);
+    res.json({ success: true, message: 'Conta desativada. Histórico financeiro preservado.' });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: publicError(error, 'Não foi possível excluir a conta.') });
+  }
 };
 
 module.exports = {

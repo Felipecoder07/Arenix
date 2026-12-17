@@ -1,9 +1,11 @@
 import { ToastLayer } from "../../components/ToastLayer";
 import { ArenaPortalButton } from '../../components/ArenaPortalButton';
+import { SubscriptionCancellation } from '../../components/admin/SubscriptionCancellation';
+import { ArenaClosure } from '../../components/admin/ArenaClosure';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { usePixRecovery } from '../../hooks/usePixRecovery';
 import { createPortal } from 'react-dom';
-import { useOutletContext } from 'react-router-dom';
+import { Link, useOutletContext } from 'react-router-dom';
 import QRCode from 'react-qr-code';
 import {
   Zap,
@@ -30,20 +32,32 @@ import { subscriptionDate } from '../../utils/subscriptionDate';
 import { apiFetch as fetch } from '../../utils/apiFetch';
 import { getStoredUser } from '../../utils/session';
 import type { Announcement } from '../../types/api';
+import './subscriptionReceiptPrint.css';
 
 interface PlanoDados {
   arena_id: number;
   arena_nome: string;
   arena_status: number; // 1 = Ativa, 0 = Inadimplente/Bloqueada
+  assinatura_encerra_em?: string | null;
+  assinatura_cancelada_em?: string | null;
   dia_vencimento: number;
   trial_expira_em: string | null;
   em_trial?: boolean;
   dias_restantes_trial?: number;
+  dias_totais_trial?: number | null;
   ciclo_cobranca?: string;
   cobertura_ate?: string | null;
   proximo_vencimento?: string | null;
   meses_adiantados?: number;
   proxima_competencia?: string | null;
+  troca_agendada?: {
+    plano_nome: string;
+    ciclo: 'mensal' | 'anual';
+    inicio: string;
+    valor: number;
+    fatura_id: number | null;
+    impedimento: string | null;
+  } | null;
   plano: {
     id: number;
     nome: string;
@@ -65,11 +79,12 @@ interface PlanoDados {
 }
 
 interface Fatura {
+  cancelada_por_encerramento?: number;
   id: number;
   valor: number;
   data_vencimento: string;
   data_pagamento: string | null;
-  status: 'Paga' | 'Pendente' | 'Atrasada';
+  status: 'Paga' | 'Pendente' | 'Atrasada' | 'Cancelada';
   gateway_ref: string | null;
   copia_cola: string | null;
   qr_expira_em: string | null;
@@ -96,6 +111,15 @@ interface PlanoItem {
   max_usuarios: number;
   valor_mensal: number;
   valor_anual: number;
+}
+
+interface CotacaoPlano {
+  tipo: 'agendada' | 'proporcional' | 'novo_ciclo' | 'integral';
+  valor_centavos: number;
+  recorrencia_centavos: number;
+  credito_centavos: number;
+  inicio: string;
+  fim: string;
 }
 
 interface ReciboData {
@@ -132,6 +156,43 @@ interface ReciboData {
   };
 }
 
+function avisosDeCapacidade(plano: PlanoItem, uso: PlanoDados['uso'] | undefined) {
+  if (!uso) return [];
+  const avisos = [];
+  if (plano.max_quadras > 0 && uso.quadras_usadas > plano.max_quadras) {
+    const excedentes = uso.quadras_usadas - plano.max_quadras;
+    avisos.push({
+      aba: 'quadras',
+      acao: 'Gerenciar quadras',
+      mensagem: `Sua arena tem ${uso.quadras_usadas} quadras ativas. O plano ${plano.nome} permite até ${plano.max_quadras}. Desative ou arquive pelo menos ${excedentes} ${excedentes === 1 ? 'quadra' : 'quadras'} para continuar.`,
+    });
+  }
+  if (plano.max_usuarios > 0 && uso.usuarios_usados > plano.max_usuarios) {
+    avisos.push({
+      aba: 'usuarios',
+      acao: 'Gerenciar usuários',
+      mensagem: `Sua arena tem ${uso.usuarios_usados} usuários ativos da equipe. O plano ${plano.nome} permite até ${plano.max_usuarios}. Remova os usuários excedentes para continuar.`,
+    });
+  }
+  return avisos;
+}
+
+function AvisosDeCapacidade({ id, avisos }: { id: string; avisos: ReturnType<typeof avisosDeCapacidade> }) {
+  if (!avisos.length) return null;
+  return (
+    <div id={id} role="status" className="mt-3 space-y-2 text-xs text-[#6F4300]">
+      {avisos.map(aviso => (
+        <div key={aviso.aba}>
+          <p>{aviso.mensagem}</p>
+          <Link to={`/admin/configuracoes?aba=${aviso.aba}`} className="font-semibold underline">
+            {aviso.acao}
+          </Link>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function AdminAssinatura() {
   const pixRecovery = usePixRecovery();
   const { onToggleSidebar } = useOutletContext<{ onToggleSidebar?: () => void }>() || {};
@@ -155,7 +216,34 @@ export function AdminAssinatura() {
   const [modalPlanosOpen, setModalPlanosOpen] = useState(false);
   const [planosDisponiveis, setPlanosDisponiveis] = useState<PlanoItem[]>([]);
   const [erroPlanos, setErroPlanos] = useState<string | null>(null);
-  const [confirmacaoPlano, setConfirmacaoPlano] = useState<{ plano: PlanoItem; ciclo: 'mensal' | 'anual'; totalCentavos: number } | null>(null);
+  const [confirmacaoPlano, setConfirmacaoPlano] = useState<{ plano: PlanoItem; ciclo: 'mensal' | 'anual'; momento: 'agora' | 'renovacao' } | null>(null);
+  const [cotacao, setCotacao] = useState<CotacaoPlano | null>(null);
+  const [erroCotacao, setErroCotacao] = useState<string | null>(null);
+  const [cancelandoTroca, setCancelandoTroca] = useState(false);
+  const avisosConfirmacao = confirmacaoPlano ? avisosDeCapacidade(confirmacaoPlano.plano, dados?.uso) : [];
+
+  useEffect(() => {
+    setCotacao(null);
+    setErroCotacao(null);
+    if (!confirmacaoPlano) return;
+    const abort = new AbortController();
+    const { plano, ciclo, momento } = confirmacaoPlano;
+    async function prever() {
+      try {
+        const res = await fetch('/api/tenant/assinatura/prever-troca', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: abort.signal,
+          body: JSON.stringify({ plano_id: plano.id, ciclo, momento }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Não foi possível calcular a troca.');
+        if (!abort.signal.aborted) setCotacao(data);
+      } catch (err) {
+        if (!abort.signal.aborted) setErroCotacao(errorMessage(err));
+      }
+    }
+    void prever();
+    return () => abort.abort();
+  }, [confirmacaoPlano]);
   const enviandoTroca = useRef(false);
   const [loadingPlanos, setLoadingPlanos] = useState(false);
   const [solicitandoUpgradeId, setSolicitandoUpgradeId] = useState<number | null>(null);
@@ -296,8 +384,8 @@ export function AdminAssinatura() {
 
   // Solicitar upgrade de plano
   const handleSolicitarUpgrade = async () => {
-    if (!confirmacaoPlano || enviandoTroca.current) return;
-    const { plano, ciclo: cicloEscolhido, totalCentavos } = confirmacaoPlano;
+    if (!confirmacaoPlano || !cotacao || enviandoTroca.current || avisosConfirmacao.length) return;
+    const { plano, ciclo: cicloEscolhido, momento } = confirmacaoPlano;
     const planoId = plano.id;
     enviandoTroca.current = true;
     setSolicitandoUpgradeId(planoId);
@@ -305,7 +393,10 @@ export function AdminAssinatura() {
       const res = await fetch('/api/tenant/assinatura/solicitar-upgrade', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plano_id: planoId, ciclo: cicloEscolhido, valor_confirmado_centavos: totalCentavos }),
+        body: JSON.stringify({
+          plano_id: planoId, ciclo: cicloEscolhido, momento,
+          valor_confirmado_centavos: cotacao.valor_centavos, inicio_confirmado: cotacao.inicio, tipo_confirmado: cotacao.tipo,
+        }),
       });
 
       const resData = await res.json();
@@ -317,10 +408,20 @@ export function AdminAssinatura() {
 
       setModalPlanosOpen(false);
       setConfirmacaoPlano(null);
+      if (resData.tipo === 'agendada') {
+        showToast(`Troca para o plano ${resData.plano_nome} agendada para ${formatarDataBR(resData.inicio)}.`, 'info');
+        void carregarDados();
+        return;
+      }
+      if (!resData.fatura_id) {
+        showToast(`Plano ${resData.plano_nome} ativo.`, 'info');
+        void carregarDados();
+        return;
+      }
       setFaturaSelecionada({
         id: resData.fatura_id,
         valor: resData.valor,
-        data_vencimento: new Date().toISOString().split('T')[0],
+        data_vencimento: resData.inicio || cotacao.inicio,
         data_pagamento: null,
         status: 'Pendente',
         gateway_ref: resData.pix?.gateway_ref || null,
@@ -341,6 +442,20 @@ export function AdminAssinatura() {
     } finally {
       enviandoTroca.current = false;
       setSolicitandoUpgradeId(null);
+    }
+  };
+
+  const cancelarTrocaAgendada = async () => {
+    setCancelandoTroca(true);
+    try {
+      const res = await fetch('/api/tenant/assinatura/troca-agendada', { method: 'DELETE' });
+      if (!res.ok) throw new Error((await res.json()).error || 'Não foi possível cancelar a troca.');
+      showToast('Troca de plano cancelada.', 'info');
+      await carregarDados();
+    } catch (err) {
+      showToast(errorMessage(err), 'error');
+    } finally {
+      setCancelandoTroca(false);
     }
   };
 
@@ -474,9 +589,13 @@ export function AdminAssinatura() {
   const usuariosPct = maxUsuarios > 0 ? Math.min(100, Math.round((usuariosUsados / maxUsuarios) * 100)) : 0;
 
   const isTrial = dados?.em_trial ?? false;
+  const encerramento = subscriptionDate(dados?.assinatura_encerra_em);
+  const fimTrial = subscriptionDate(dados?.trial_expira_em);
   const diasRestantes = dados?.dias_restantes_trial ?? 0;
-  const diasConsumidos = Math.max(0, 30 - diasRestantes);
-  const trialPercentage = Math.min(100, Math.max(0, Math.round((diasConsumidos / 30) * 100))) || 50;
+  const diasTotais = dados?.dias_totais_trial ?? 0;
+  const trialPercentage = isTrial && Number.isInteger(diasTotais) && diasTotais > 0 && Number.isInteger(dados?.dias_restantes_trial)
+    ? Math.min(100, Math.max(0, Math.round(((diasTotais - diasRestantes) / diasTotais) * 100)))
+    : null;
 
   // Fatura mais recente / pendente
   const faturaPendente = faturas.filter((f) => f.status === 'Pendente' || f.status === 'Atrasada')
@@ -516,6 +635,7 @@ export function AdminAssinatura() {
       className="admin-assinatura-page w-full flex flex-col min-w-0 font-[Inter,system-ui,sans-serif]"
     >
       {pixRecovery.notice}
+      <ArenaClosure statusOnly />
       {/* Toast Notification */}
       {toast && (
         <ToastLayer><div
@@ -578,11 +698,12 @@ export function AdminAssinatura() {
             className="box-border w-fit shrink-0 h-fit flex flex-wrap gap-[10px] justify-start items-center"
           >
             {/* Ação topo Pagar mensalidade */}
+            {(!encerramento || faturaPendente) && (
             <button
               data-pencil-name="Ação topo Pagar mensalidade"
               type="button"
               disabled={adiantandoMensalidade}
-              onClick={handleAdiantarMensalidade}
+              onClick={() => encerramento && faturaPendente ? handlePagarPix(faturaPendente) : handleAdiantarMensalidade()}
               className="box-border w-fit shrink-0 h-[38px] flex flex-row gap-[8px] px-[14px] justify-start items-center bg-[#C9FF3B] hover:bg-[#b8f028] rounded-[10px] transition-all cursor-pointer shadow-sm active:scale-95"
             >
               <Zap size={15} className="text-[#071915] shrink-0 fill-[#071915]" />
@@ -593,8 +714,10 @@ export function AdminAssinatura() {
                 {adiantandoMensalidade ? 'Gerando...' : 'Pagar mensalidade'}
               </div>
             </button>
+            )}
 
             {/* Ação topo Trocar plano */}
+            {!encerramento && (
             <button
               data-pencil-name="Ação topo Trocar plano"
               type="button"
@@ -609,6 +732,7 @@ export function AdminAssinatura() {
                 Trocar plano
               </div>
             </button>
+            )}
 
             {/* Acesso usuário Assinatura refinado */}
             <div
@@ -680,6 +804,22 @@ export function AdminAssinatura() {
           </div>
         </div>
 
+        {encerramento ? (
+          <div role="status" className="rounded-xl border border-border-passive bg-card p-4 text-sm text-charcoal">
+            <p className="font-semibold">Renovação cancelada</p>
+            <p>Fim do acesso operacional em {encerramento.formatada}. Faturas e recibos continuam disponíveis.</p>
+            {dados?.assinatura_cancelada_em && (
+              <p className="mt-1 text-xs text-muted">
+                Cancelamento registrado em {new Date(dados.assinatura_cancelada_em).toLocaleString('pt-BR')}.
+              </p>
+            )}
+          </div>
+        ) : user?.perfil === 'Administrador' && (
+          <div className="flex justify-end">
+            <SubscriptionCancellation onCancelled={() => void carregarDados()} />
+          </div>
+        )}
+
         {/* Painel do Plano Atual */}
         <div
           data-pencil-name="Painel do Plano Atual"
@@ -700,7 +840,7 @@ export function AdminAssinatura() {
                   data-pencil-name="Texto Trial"
                   className="text-[11px]/[normal] box-border text-[#071915] font-[Inter,system-ui,sans-serif] font-bold tracking-[0.5px] text-left whitespace-nowrap"
                 >
-                  TRIAL ATIVO · {diasRestantes} DIAS RESTANTES
+                  TRIAL ATIVO · {diasRestantes} {diasRestantes === 1 ? 'DIA RESTANTE' : 'DIAS RESTANTES'}
                 </div>
               </div>
             ) : (
@@ -764,7 +904,7 @@ export function AdminAssinatura() {
                   data-pencil-name="Valor Fim do trial"
                   className="text-[15px]/[normal] box-border text-[#FFFFFF] font-[Inter,system-ui,sans-serif] font-bold text-left whitespace-nowrap"
                 >
-                  {proximaData?.formatada || 'Data indisponível'}
+                  {(isTrial ? fimTrial : proximaData)?.formatada || 'Data indisponível'}
                 </div>
                 <div
                   data-pencil-name="Label Fim do trial"
@@ -810,44 +950,53 @@ export function AdminAssinatura() {
               data-pencil-name="Texto Continuidade"
               className="text-[12px]/[normal] box-border w-full text-[#C6D0C3] font-[Inter,system-ui,sans-serif] font-normal text-left leading-snug"
             >
-              Efetive a assinatura antes do fim do trial para evitar bloqueio de automações e portal.
+              {encerramento
+                ? 'Consulte as faturas emitidas e os recibos no histórico.'
+                : 'Efetive a assinatura antes do fim do trial para evitar bloqueio de automações e portal.'}
             </div>
 
-            {/* Linha Trial Progresso */}
-            <div
-              data-pencil-name="Linha Trial Progresso"
-              className="box-border w-full h-fit shrink-0 flex flex-col gap-[8px] justify-start items-start"
-            >
+            {trialPercentage !== null && (
               <div
-                data-pencil-name="Topo Trial Progresso"
-                className="box-border w-full h-fit shrink-0 flex flex-row gap-0 justify-between items-start"
+                data-pencil-name="Linha Trial Progresso"
+                className="box-border w-full h-fit shrink-0 flex flex-col gap-[8px] justify-start items-start"
               >
                 <div
-                  data-pencil-name="Label Trial Progresso"
-                  className="text-[11px]/[normal] box-border text-[#C6D0C3] font-[Inter,system-ui,sans-serif] font-bold text-left whitespace-nowrap"
+                  data-pencil-name="Topo Trial Progresso"
+                  className="box-border w-full h-fit shrink-0 flex flex-row gap-0 justify-between items-start"
                 >
-                  Trial consumido
+                  <div
+                    data-pencil-name="Label Trial Progresso"
+                    className="text-[11px]/[normal] box-border text-[#C6D0C3] font-[Inter,system-ui,sans-serif] font-bold text-left whitespace-nowrap"
+                  >
+                    Trial consumido
+                  </div>
+                  <div
+                    data-pencil-name="Valor Trial Progresso"
+                    className="text-[11px]/[normal] box-border text-[#C9FF3B] font-[Inter,system-ui,sans-serif] font-bold text-left whitespace-nowrap"
+                  >
+                    {trialPercentage}%
+                  </div>
                 </div>
                 <div
-                  data-pencil-name="Valor Trial Progresso"
-                  className="text-[11px]/[normal] box-border text-[#C9FF3B] font-[Inter,system-ui,sans-serif] font-bold text-left whitespace-nowrap"
+                  role="progressbar"
+                  aria-label="Trial consumido"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={trialPercentage}
+                  data-pencil-name="Barra Trial"
+                  className="box-border w-full h-[9px] shrink-0 bg-[#2A342D] rounded-[9px] relative overflow-hidden"
                 >
-                  {trialPercentage}%
+                  <div
+                    data-pencil-name="Preenchimento Trial"
+                    style={{ width: `${trialPercentage}%` }}
+                    className="box-border h-[9px] absolute left-0 top-0 bg-[#C9FF3B] rounded-[9px] transition-all duration-500"
+                  />
                 </div>
               </div>
-              <div
-                data-pencil-name="Barra Trial"
-                className="box-border w-full h-[9px] shrink-0 bg-[#2A342D] rounded-[9px] relative overflow-hidden"
-              >
-                <div
-                  data-pencil-name="Preenchimento Trial"
-                  style={{ width: `${trialPercentage}%` }}
-                  className="box-border h-[9px] absolute left-0 top-0 bg-[#C9FF3B] rounded-[9px] transition-all duration-500"
-                />
-              </div>
-            </div>
+            )}
 
             {/* CTA Hero Assinatura */}
+            {!encerramento && (
             <button
               data-pencil-name="CTA Hero Assinatura"
               type="button"
@@ -863,6 +1012,7 @@ export function AdminAssinatura() {
                 Efetivar assinatura agora
               </div>
             </button>
+            )}
           </div>
         </div>
 
@@ -1048,6 +1198,7 @@ export function AdminAssinatura() {
           </div>
 
           {/* Linha do tempo de cobrança */}
+          {!encerramento && (
           <div
             data-pencil-name="Linha do tempo de cobrança"
             className="box-border flex-1 h-full flex flex-col gap-[14px] p-[20px] justify-start items-start bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[20px] shadow-sm min-w-0"
@@ -1184,6 +1335,7 @@ export function AdminAssinatura() {
               </div>
             </div>
           </div>
+          )}
         </div>
 
         {/* Faturas e Pagamentos Autêntico */}
@@ -1202,6 +1354,7 @@ export function AdminAssinatura() {
             >
               Faturas
             </div>
+            {!encerramento && (
             <button
               data-pencil-name="Pagar Antecipado Premium"
               type="button"
@@ -1217,6 +1370,7 @@ export function AdminAssinatura() {
                 Pagar antecipado
               </div>
             </button>
+            )}
           </div>
 
           {/* Resumo Faturas Compacto */}
@@ -1262,6 +1416,17 @@ export function AdminAssinatura() {
               </div>
 
               {/* Botão de Pagamento na Fatura Atual */}
+              {dados?.troca_agendada && <div className="mb-3 space-y-2 text-sm" role="status">
+                <p>Plano {dados.troca_agendada.plano_nome} agendado para {formatarDataBR(dados.troca_agendada.inicio)} · {formatCurrency(dados.troca_agendada.valor)}.</p>
+                {dados.troca_agendada.impedimento && <p className="text-red-800">{dados.troca_agendada.impedimento}</p>}
+                {dados.troca_agendada.impedimento && !dados.troca_agendada.fatura_id &&
+                  <p>Ao manter o plano {dados.plano.nome}, a renovação será de {formatCurrency(dados.ciclo_cobranca === 'anual'
+                    ? (dados.plano.valor_anual || 0) * 12 : dados.plano.valor_mensal)}.</p>}
+                {!dados.troca_agendada.fatura_id && <button type="button" disabled={cancelandoTroca}
+                  onClick={cancelarTrocaAgendada} className="underline">{dados.troca_agendada.impedimento
+                    ? `Manter plano ${dados.plano.nome}` : 'Cancelar troca agendada'}</button>}
+              </div>}
+              {(!encerramento || faturaPendente) && (
               <button
                 type="button"
                 onClick={() => faturaPendente ? handlePagarPix(faturaPendente) : handleAdiantarMensalidade()}
@@ -1269,8 +1434,9 @@ export function AdminAssinatura() {
                 className="mt-3 w-full h-[36px] bg-[#C9FF3B] hover:bg-[#b8f028] text-[#071915] font-bold text-xs rounded-[10px] flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow active:scale-95"
               >
                 <Zap size={14} className="fill-[#071915]" />
-                {faturaPendente ? 'Pagar Fatura com Pix' : 'Adiantar Mensalidade com Pix'}
+                {faturaPendente ? 'Pagar Fatura com Pix' : dados?.troca_agendada ? 'Adiantar pagamento do plano agendado' : 'Adiantar Mensalidade com Pix'}
               </button>
+              )}
             </div>
 
             {/* Histórico Recente Compacto */}
@@ -1329,7 +1495,7 @@ export function AdminAssinatura() {
                             }`}
                           >
                             <span className="text-[10px]/[normal] font-bold whitespace-nowrap">
-                              {fat.status}
+                              {isPaga && fat.cancelada_por_encerramento ? 'Em conciliação' : fat.status}
                             </span>
                           </div>
 
@@ -1342,7 +1508,7 @@ export function AdminAssinatura() {
                             >
                               <FileText size={12} /> Recibo
                             </button>
-                          ) : (
+                          ) : fat.status !== 'Cancelada' && (
                             <button
                               type="button"
                               onClick={() => handlePagarPix(fat)}
@@ -1707,6 +1873,7 @@ export function AdminAssinatura() {
                   const isEnterprise = p.valor_mensal === 0 || p.nome.toLowerCase().includes('enterprise');
                   const isPro = p.nome.toLowerCase().includes('pro');
                   const valor = cicloSelecionado === 'anual' ? p.valor_anual : p.valor_mensal;
+                  const avisos = isCurrent || isEnterprise ? [] : avisosDeCapacidade(p, dados?.uso);
 
                   // Tagline based on Penpot design
                   const tagline = isEnterprise
@@ -1864,8 +2031,9 @@ export function AdminAssinatura() {
                           <button
                             type="button"
                             data-pencil-name={`Botão Refinado ${p.nome}`}
-                            disabled={solicitandoUpgradeId !== null || valor <= 0}
-                            onClick={() => setConfirmacaoPlano({ plano: p, ciclo: cicloSelecionado, totalCentavos: Math.round(valor * 100) * (cicloSelecionado === 'anual' ? 12 : 1) })}
+                            disabled={solicitandoUpgradeId !== null || valor <= 0 || avisos.length > 0}
+                            aria-describedby={avisos.length ? `limites-plano-${p.id}` : undefined}
+                            onClick={() => setConfirmacaoPlano({ plano: p, ciclo: cicloSelecionado, momento: 'agora' })}
                             className={`box-border w-full h-[40px] shrink-0 flex flex-row gap-0 justify-center items-center rounded-[12px] cursor-pointer transition-colors shadow-sm disabled:opacity-50 border-0 ${
                               isPro
                                 ? 'bg-[#2563EB] hover:bg-[#1d4ed8] text-[#FFFFFF]'
@@ -1873,10 +2041,11 @@ export function AdminAssinatura() {
                             }`}
                           >
                             <div className="text-[13px]/[normal] box-border font-[Inter,system-ui,sans-serif] font-bold text-left whitespace-nowrap">
-                              {valor <= 0 ? 'Ciclo indisponível' : 'Selecionar plano'}
+                              {avisos.length ? 'Capacidade excedida' : valor <= 0 ? 'Ciclo indisponível' : 'Selecionar plano'}
                             </div>
                           </button>
                         )}
+                        <AvisosDeCapacidade id={`limites-plano-${p.id}`} avisos={avisos} />
                       </div>
                     </div>
                   );
@@ -1900,15 +2069,35 @@ export function AdminAssinatura() {
                 <div className="p-4 rounded-xl bg-[#FBFAF7] border border-[#F0EBE4] flex flex-col gap-1.5 text-xs">
                   <p className="text-[#6F766F]">Plano atual: {dados?.plano.nome} ({dados?.ciclo_cobranca || 'mensal'}).</p>
                   <p className="font-semibold">Plano escolhido: {confirmacaoPlano.plano.nome} · Ciclo {confirmacaoPlano.ciclo}.</p>
-                  <p className="pt-2 mt-1 border-t border-[#F0EBE4] text-lg font-bold">Total: {formatCurrency(confirmacaoPlano.totalCentavos / 100)}</p>
+                  {cotacao && <p className="pt-2 mt-1 border-t border-[#F0EBE4] text-lg font-bold">
+                    {cotacao.tipo === 'agendada' ? 'Próxima cobrança' : 'Total do Pix'} {formatCurrency(cotacao.valor_centavos / 100)}
+                  </p>}
                 </div>
-                <div className="flex flex-col gap-1.5 text-[11px] text-[#6F766F] leading-relaxed">
-                  <p>Cobrança integral de {confirmacaoPlano.ciclo === 'anual' ? '12 meses' : '1 mês'}. A vigência e os novos limites começam após a confirmação do pagamento.</p>
-                  <p>O novo ciclo substitui o período anterior, sem desconto proporcional ou crédito automático pelo período já pago.</p>
-                </div>
+                {confirmacaoPlano.ciclo !== (dados?.ciclo_cobranca || 'mensal') && dados?.cobertura_ate &&
+                  <label className="flex items-center gap-2 text-xs">
+                    <input type="checkbox" checked={confirmacaoPlano.momento === 'renovacao'} onChange={event => {
+                      setCotacao(null);
+                      setConfirmacaoPlano({ ...confirmacaoPlano, momento: event.target.checked ? 'renovacao' : 'agora' });
+                    }} />
+                    Começar o novo ciclo na próxima renovação
+                  </label>}
+                {erroCotacao && <p role="alert" className="text-sm text-red-800">{erroCotacao}</p>}
+                {!cotacao && !erroCotacao && <p role="status" className="text-xs">Calculando a troca de plano…</p>}
+                {cotacao && <div className="flex flex-col gap-1.5 text-xs text-[#6F766F]">
+                  {cotacao.tipo === 'agendada' ? <>
+                    <p>O plano atual continua até a renovação em {formatarDataBR(cotacao.inicio)}. A troca é agendada agora, sem Pix obrigatório.</p>
+                    <p>O novo período vai de {formatarDataBR(cotacao.inicio)} a {formatarDataBR(cotacao.fim)}.</p>
+                  </> : <>
+                    {cotacao.tipo === 'proporcional' && <p>Diferença proporcional até {formatarDataBR(cotacao.fim)}. A data de renovação continua a mesma.</p>}
+                    {cotacao.tipo === 'novo_ciclo' && <p>Crédito pelo período já pago {formatCurrency(cotacao.credito_centavos / 100)}.</p>}
+                    <p>O novo plano entra em vigor após a confirmação do pagamento.</p>
+                    <p>Próxima renovação {formatarDataBR(cotacao.fim)} · {formatCurrency(cotacao.recorrencia_centavos / 100)} por ciclo.</p>
+                  </>}
+                </div>}
+                <AvisosDeCapacidade id="limites-plano-confirmacao" avisos={avisosConfirmacao} />
                 <div className="flex gap-2 justify-end">
                   <button type="button" disabled={solicitandoUpgradeId !== null} onClick={() => setConfirmacaoPlano(null)} className="px-4 py-2 rounded-xl bg-[#FFFFFF] border border-[#DED6CA] text-xs font-semibold text-[#071915] hover:bg-[#F7F2EA] transition-colors disabled:opacity-50">Voltar</button>
-                  <button type="button" disabled={solicitandoUpgradeId !== null} onClick={handleSolicitarUpgrade} className="px-4 py-2 rounded-xl bg-[#071915] text-white text-xs font-bold hover:bg-[#122822] transition-colors disabled:opacity-50">{solicitandoUpgradeId !== null ? 'Processando...' : 'Confirmar e gerar Pix'}</button>
+                  <button type="button" disabled={!cotacao || solicitandoUpgradeId !== null || avisosConfirmacao.length > 0} aria-describedby={avisosConfirmacao.length ? 'limites-plano-confirmacao' : undefined} onClick={handleSolicitarUpgrade} className="px-4 py-2 rounded-xl bg-[#071915] text-white text-xs font-bold hover:bg-[#122822] transition-colors disabled:opacity-50">{solicitandoUpgradeId !== null ? 'Processando...' : cotacao?.tipo === 'agendada' ? 'Agendar troca' : 'Confirmar e gerar Pix'}</button>
                 </div>
               </section>
             )}
@@ -1923,7 +2112,7 @@ export function AdminAssinatura() {
                 data-pencil-name="Texto Footer Modal Planos"
                 className="text-[12px]/[normal] box-border text-[#536174] font-[Inter,system-ui,sans-serif] font-normal text-left"
               >
-                Sem fidelidade. O upgrade é liberado após confirmação do Pix ou pagamento aprovado.
+                Confira a vigência e o valor antes de confirmar a troca.
               </div>
             </div>
           </div>
@@ -1999,7 +2188,7 @@ export function AdminAssinatura() {
                                   : 'bg-[#FFF3D9] text-[#A85B00]'
                               }`}
                             >
-                              {f.status}
+                              {isPaga && f.cancelada_por_encerramento ? 'Em conciliação' : f.status}
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-right">
@@ -2011,7 +2200,7 @@ export function AdminAssinatura() {
                               >
                                 Recibo
                               </button>
-                            ) : (
+                            ) : f.status !== 'Cancelada' && (
                               <button
                                 type="button"
                                 onClick={() => handlePagarPix(f)}
@@ -2040,24 +2229,28 @@ export function AdminAssinatura() {
         createPortal(
           <div
             data-pencil-name="Overlay Recibo"
-            className="fixed inset-0 bg-[#07191599] backdrop-blur-sm z-[9999] flex items-center justify-center p-4 animate-fadeIn overflow-y-auto"
+            className="subscription-receipt-layer fixed inset-0 bg-[#07191599] backdrop-blur-sm z-[9999] flex items-center justify-center p-4 animate-fadeIn overflow-y-auto"
             onClick={(e) => {
               if (e.target === e.currentTarget) setModalReciboOpen(false);
             }}
           >
           <div
             data-pencil-name="Modal Recibo"
-            className="box-border w-full max-w-[520px] bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[24px] p-6 shadow-2xl flex flex-col gap-4 animate-scale-in"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="subscription-receipt-title"
+            className="subscription-receipt box-border w-full max-w-[520px] bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[24px] p-6 shadow-2xl flex flex-col gap-4 animate-scale-in"
           >
             <div className="flex items-center justify-between pb-3 border-b border-[#F0EBE4]">
               <div className="flex items-center gap-2">
                 <FileText size={18} className="text-[#138A4B]" />
-                <h3 className="text-base font-bold text-[#071915]">Recibo de Pagamento</h3>
+                <h3 id="subscription-receipt-title" className="text-base font-bold text-[#071915]">Recibo de Pagamento</h3>
               </div>
               <button
                 type="button"
+                aria-label="Fechar recibo"
                 onClick={() => setModalReciboOpen(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center bg-[#F7F2EA] hover:bg-[#EBE4D8] text-[#6F766F] transition-colors"
+                className="subscription-receipt-controls w-8 h-8 rounded-full flex items-center justify-center bg-[#F7F2EA] hover:bg-[#EBE4D8] text-[#6F766F] transition-colors"
               >
                 <X size={16} />
               </button>
@@ -2101,6 +2294,10 @@ export function AdminAssinatura() {
                     <span className="text-[#6F766F] text-[11px] block">Método</span>
                     <strong className="text-xs">{reciboSelecionado.fatura.metodo_pagamento || 'Não informado'}</strong>
                   </div>
+                  <div>
+                    <span className="text-[#6F766F] text-[11px] block">Status da Fatura</span>
+                    <strong className="text-xs text-[#138A4B]">{reciboSelecionado.fatura.status}</strong>
+                  </div>
                 </div>
 
                 {/* Arena e Emissor */}
@@ -2122,7 +2319,7 @@ export function AdminAssinatura() {
                   </div>
                 </div>
 
-                <div className="flex gap-2 justify-end pt-2 border-t border-[#F0EBE4]">
+                <div className="subscription-receipt-controls flex gap-2 justify-end pt-2 border-t border-[#F0EBE4]">
                   <button
                     type="button"
                     onClick={() => window.print()}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { X, Eye, EyeOff } from 'lucide-react';
 
 interface ModalProps {
@@ -13,14 +13,42 @@ interface ModalProps {
 
 export function Modal({ open, onClose, title, description, children, footer, size = 'md' }: Readonly<ModalProps>) {
   const ref = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const closeRef = useRef(onClose);
+  useEffect(() => { closeRef.current = onClose; }, [onClose]);
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const previous = document.activeElement;
+    const tabStops = () => [...(ref.current?.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]',
+    ) ?? [])].filter(element => element.getClientRects().length > 0);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeRef.current();
+      if (e.key !== 'Tab') return;
+      const stops = tabStops();
+      const first = stops[0];
+      const last = stops[stops.length - 1];
+      if (!first || !last) { e.preventDefault(); return; }
+      if (!ref.current?.contains(document.activeElement) || (e.shiftKey && document.activeElement === first) ||
+        (!e.shiftKey && document.activeElement === last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
+    };
+    const frame = requestAnimationFrame(() => {
+      if (!ref.current?.contains(document.activeElement)) (tabStops()[0] || ref.current)?.focus();
+    });
     document.addEventListener('keydown', onKey);
+    const overflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = ''; };
-  }, [open, onClose]);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener('keydown', onKey);
+      document.body.style.overflow = overflow;
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    };
+  }, [open]);
 
   if (!open) return null;
   const maxW = size === 'sm' ? 'max-w-md' : size === 'lg' ? 'max-w-3xl' : 'max-w-xl';
@@ -38,10 +66,12 @@ export function Modal({ open, onClose, title, description, children, footer, siz
         className={`relative w-full ${maxW} bg-off-white rounded-2xl shadow-overlay animate-scale-in border border-border-passive`}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
       >
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-border-passive">
           <div>
-            <h3 className="text-base font-semibold text-charcoal">{title}</h3>
+            <h3 id={titleId} className="text-base font-semibold text-charcoal">{title}</h3>
             {description && <p className="text-sm text-muted mt-0.5">{description}</p>}
           </div>
           <button onClick={onClose} className="text-muted hover:text-charcoal p-1 -mr-1 rounded-md hover:bg-cream-surface transition-colors" aria-label="Fechar">

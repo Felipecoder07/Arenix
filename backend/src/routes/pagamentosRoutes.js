@@ -24,7 +24,7 @@ router.get('/reserva/:reserva_id/estorno', verifyToken, requirePermission('payme
 router.get('/reserva/:reserva_id', verifyToken, requirePermission('payments.read'), async (req, res) => {
   try {
     const pags = await db.allAsync(`
-      SELECT p.* FROM Pagamentos p
+      SELECT p.id,p.reserva_id,p.valor,p.metodo,p.registrado_por,p.registrado_em,p.desconto_centavos FROM Pagamentos p
       JOIN Reservas r ON p.reserva_id = r.id
       WHERE p.reserva_id = ? AND r.tenant_id = ?
       ORDER BY p.registrado_em ASC

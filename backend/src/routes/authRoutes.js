@@ -2,31 +2,52 @@ const logger = require('../utils/safeLogger').forModule('authRoutes');
 const express = require('express');
 const router = express.Router();
 const { login, logout, register, forgotPassword, resetPassword } = require('../controllers/authController');
-const { loginLimiter, recoveryLimiter } = require('../middlewares/rateLimiter');
+const { loginIpLimiter, loginLimiter, recoveryLimiter } = require('../middlewares/rateLimiter');
 const { verifyToken } = require('../middlewares/auth');
 const db = require('../config/database');
 const { publicArenaSignup } = require('../config/publicArenaSignup');
 
-router.post('/login', loginLimiter, login);
+router.post('/login', loginIpLimiter, loginLimiter, login);
+router.post('/conta/sessao', loginIpLimiter, loginLimiter, (req, res) => { req.accountOnly = true; return login(req, res); });
+const staffAccount = require('../services/staffAccountService');
+const accountRoute = handler => async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    req.user = await require('../services/sessionService').authenticate(req);
+    res.json(await handler(req, res));
+  } catch (error) {
+    if (!error.status) logger.error('Falha em Minha conta.', error);
+    res.status(error.status || 500).json({ error: require('../utils/security').publicError(error, 'Não foi possível concluir a operação de conta.') });
+  }
+};
+router.get('/conta', accountRoute(req => staffAccount.preview(req.user)));
+router.post('/conta/exclusao', recoveryLimiter, accountRoute(staffAccount.removeSelf));
+router.post('/conta/titularidade', recoveryLimiter, accountRoute(staffAccount.requestTransfer));
+router.post('/conta/titularidade/:id', recoveryLimiter, accountRoute(staffAccount.decideTransfer));
 router.post('/register', recoveryLimiter, register);
 router.post('/alterar-senha', verifyToken, recoveryLimiter, require('../controllers/passwordController').changeOwnPassword);
 router.post('/logout', verifyToken, logout);
 router.post('/forgot-password', recoveryLimiter, forgotPassword);
 router.post('/reset-password', recoveryLimiter, resetPassword);
 
-router.get('/cadastro-comercial', (req, res) => {
-  res.set('Cache-Control', 'no-store').json(publicArenaSignup());
+router.get('/cadastro-comercial', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const oferta = publicArenaSignup();
+  if (!oferta.habilitado) return res.json(oferta);
+  try {
+    const { diasTrial } = await require('../services/saasCalendarService').configurarCadastro();
+    return res.json({ ...oferta, trial_dias: diasTrial });
+  } catch (error) {
+    logger.error('Falha ao consultar oferta do cadastro comercial.', error);
+    return res.status(503).json({ error: 'Não foi possível verificar a oferta de cadastro.' });
+  }
 });
 
 // Rota pública para obter planos na Landing Page
 router.get('/planos', async (req, res) => {
   try {
     const planos = await db.allAsync('SELECT * FROM PlanosSaaS ORDER BY valor_mensal ASC');
-    res.json(planos.map(plano => ({
-      ...plano,
-      valor_mensal: plano.valor_mensal / 100,
-      valor_anual: plano.valor_anual / 100,
-    })));
+    res.set('Cache-Control', 'no-store').json(planos.map(require('../services/saasPlanPrice').planoPublico));
   } catch (err) {
     res.status(500).json({ error: 'Erro ao buscar planos públicos.' });
   }
@@ -61,6 +82,10 @@ router.get('/me', verifyToken, async (req, res) => {
       return res.status(404).json({ error: 'Usuário não encontrado.' });
     }
 
+    const closing = require('../services/arenaClosureService');
+    const closure = user.tenant_id && await closing.find(user.tenant_id);
+    const cutoff = closure && closing.reachedCutoff(closure);
+
     res.json({
       autenticado: true,
       usuario: {
@@ -71,7 +96,9 @@ router.get('/me', verifyToken, async (req, res) => {
         tenant_id: user.tenant_id,
         arena_nome: user.arena_nome,
         arena_slug: user.arena_slug,
-        arena_status: user.arena_status
+        arena_status: cutoff ? 0 : user.arena_status,
+        arena_encerramento: Boolean(cutoff),
+        titular_encerramento: Boolean(cutoff && user.id === closure.usuario_id)
       }
     });
   } catch (err) {

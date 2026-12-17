@@ -6,21 +6,56 @@ const {cents,httpError}=require('../utils/security');
 const {recompute}=require('../services/paymentLedgerService');
 const {manualMethod}=require('../services/manualPaymentService');
 const { recordActivity } = require('../services/arenaActivityService');
+const receiptEmails = require('../services/manualPaymentReceiptEmailService');
+const { can } = require('../utils/permissions');
+const { hasInFlight } = require('../services/bookingCancellationService');
 const safe=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){res.status(e.status||500).json({error: require('../utils/security').publicError(e, 'Falha na operacao financeira.')})}};
 const registrarPagamento=safe(async(req,res)=>{
  const amount=cents(req.body.valor),method=manualMethod(req.body.metodo),tenant=req.user.tenant_id,id=req.body.reserva_id;
+ const discount = req.body.desconto === undefined ? 0 : cents(req.body.desconto, { zero: true });
+ const operationKey = req.get('Idempotency-Key') ?? null;
+ if (operationKey !== null && !/^[a-zA-Z0-9_-]{16,80}$/.test(operationKey)) throw httpError(400, 'Chave de pagamento inválida.');
+ if (discount && !can(req.user, 'payments.discount')) throw httpError(403, 'Seu perfil não pode conceder desconto.');
  const result=await db.transaction(async()=>{
   const r=await db.getAsync('SELECT * FROM Reservas WHERE id=? AND tenant_id=?',[id,tenant]);
   if(!r) throw httpError(404,'Reserva nao encontrada.');
-  if(['Cancelada','Cancelamento pendente'].includes(r.status)) throw httpError(400,'Reserva cancelada ou em cancelamento.');
   const paid=await db.getAsync('SELECT COALESCE(SUM(valor),0) AS total FROM Pagamentos WHERE reserva_id=?',[id]);
-  if(amount>r.valor_total-paid.total) throw httpError(400,'Valor acima do saldo devedor.');
-  const inserted=await db.runAsync('INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por) VALUES(?,?,?,?)',[id,amount,method,req.user.id]);
+  if (operationKey) {
+    const previous = await db.getAsync('SELECT * FROM Pagamentos WHERE reserva_id=? AND chave_operacao=?', [id, operationKey]);
+    if (previous) {
+      if (previous.registrado_por !== req.user.id || previous.valor !== amount || previous.metodo !== method || previous.desconto_centavos !== discount) {
+        throw httpError(409, 'A chave de pagamento já foi usada com outros dados.');
+      }
+      return { pagamento_id: previous.id, saldoDevedor: Math.max(0, r.valor_total - paid.total), novoStatus: r.status_pagamento, replayed: true };
+    }
+  }
+  if(['Cancelada','Cancelamento pendente'].includes(r.status)) throw httpError(400,'Reserva cancelada ou em cancelamento.');
+  if (await db.getAsync(`SELECT 1 FROM PaymentIntents WHERE tenant_id=? AND scope=? AND method='Cartao'
+    AND state IN ('creating','pending','unknown')`, [tenant, r.grupo_id || 'reservation:' + r.id])) {
+    throw httpError(409, 'O cartão está em processamento. Aguarde a confirmação antes de registrar outro pagamento.');
+  }
+  const balance = r.valor_total - paid.total;
+  if (discount > balance && discount > 0) throw httpError(400, 'Desconto acima do saldo devedor.');
+  if (amount > balance - discount) throw httpError(400, discount ? 'Valor acima do saldo devedor após o desconto.' : 'Valor acima do saldo devedor.');
+  if (discount > 0) {
+    if (req.user.perfil === 'Gerente' && discount > Math.floor(r.valor_total * 0.3)) throw httpError(403, 'Limite do gerente: 30%.');
+    if (await hasInFlight(r)) throw httpError(409, 'Existe cobrança online pendente.');
+    await db.runAsync('UPDATE Reservas SET valor_total=? WHERE id=?', [r.valor_total - discount, id]);
+  }
+  const inserted = await db.runAsync(
+    'INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por,desconto_centavos,chave_operacao) VALUES(?,?,?,?,?,?)',
+    [id, amount, method, req.user.id, discount, operationKey]);
   await recordActivity({ tenantId: tenant, reservationId: id, kind: 'payment', sourceKey: `manual:${inserted.lastID}`, amount, method });
-  return {pagamento_id:inserted.lastID,...await recompute(id)};
+  const saldo = await recompute(id);
+  const comprovanteAgendado = await receiptEmails.agendar(tenant, inserted.lastID, saldo.saldoDevedor);
+  return { pagamento_id: inserted.lastID, ...saldo, comprovanteAgendado };
  });
- logAuditEvent(req.user.id,'Pagamento manual','Reserva: '+id+', valor: '+amount,req.ip);
- res.status(201).json({message:'Pagamento registrado.',pagamento_id:result.pagamento_id,saldo_devedor:result.saldoDevedor,status_pagamento:result.novoStatus});
+ if (!result.replayed) logAuditEvent(req.user.id, 'Pagamento manual', `Reserva ${id}, valor em centavos ${amount}, desconto em centavos ${discount}`, req.ip);
+ res.status(201).json({message:'Pagamento registrado.',pagamento_id:result.pagamento_id,saldo_devedor:result.saldoDevedor,status_pagamento:result.novoStatus,desconto_centavos:discount});
+ if (result.comprovanteAgendado) {
+  void receiptEmails.enviar(tenant, result.pagamento_id)
+    .catch(() => logger.error('Falha ao processar o comprovante de pagamento.'));
+ }
 });
 const aplicarDesconto=safe(async(req,res)=>{
  const percent=Number(req.body.desconto_percentual);
@@ -33,8 +68,7 @@ const aplicarDesconto=safe(async(req,res)=>{
   const paid=await db.getAsync('SELECT COALESCE(SUM(valor),0) AS total FROM Pagamentos WHERE reserva_id=?',[r.id]);
   const total=Math.round(r.valor_total*(100-percent)/100);
   if(total<paid.total||r.status==='Cancelada') throw httpError(400,'Desconto abaixo do recebido ou reserva cancelada.');
-  const open=await db.getAsync("SELECT id FROM TransacoesGateway WHERE reserva_id=? AND status='Pendente'",[r.id]);
-  if(open) throw httpError(409,'Existe cobranca online pendente.');
+  if(await hasInFlight(r)) throw httpError(409,'Existe cobrança online pendente.');
   await db.runAsync('UPDATE Reservas SET valor_total=? WHERE id=?',[total,r.id]);
   return {novo_valor_total:total,...await recompute(r.id)};
  });
@@ -115,9 +149,12 @@ const listarReservasPagamentos = async (req, res) => {
       SELECT
         r.id, r.data_reserva, r.hora_inicio, r.hora_fim,
         r.valor_total, r.status, r.status_pagamento,
+        EXISTS(SELECT 1 FROM PaymentIntents i WHERE i.tenant_id=r.tenant_id AND i.scope=COALESCE(NULLIF(r.grupo_id,''),'reservation:' || r.id)
+          AND i.method='Cartao' AND i.state IN ('creating','pending','unknown')) AS cartao_em_processamento,
         c.nome AS cliente_nome, c.telefone AS cliente_telefone,
         q.nome AS quadra_nome,
         COALESCE((SELECT SUM(valor) FROM Pagamentos WHERE reserva_id = r.id), 0) AS total_pago,
+        COALESCE((SELECT SUM(desconto_centavos) FROM Pagamentos WHERE reserva_id = r.id), 0) AS desconto_centavos,
         COALESCE((SELECT GROUP_CONCAT(DISTINCT metodo) FROM Pagamentos WHERE reserva_id = r.id AND metodo != 'Estorno'), '') AS metodos
       FROM Reservas r
       JOIN Clientes c ON r.cliente_id = c.id

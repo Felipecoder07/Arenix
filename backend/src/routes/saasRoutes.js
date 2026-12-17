@@ -17,6 +17,21 @@ router.post('/arenas/:id/convite/reenvio', saasController.resendArenaInvitation)
 router.put('/arenas/:id', saasController.updateArena);
 router.delete('/arenas/:id', saasController.deleteArena);
 router.patch('/arenas/:id/status', saasController.toggleArenaStatus);
+const closure = require('../services/arenaClosureService');
+const closureAdmin = handler => async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try { res.json(await handler(req)); }
+  catch (error) {
+    res.status(error.status || 500).json({ error: require('../utils/security').publicError(error, 'Encerramento indisponível.') });
+  }
+};
+router.get('/arenas/:id/encerramento', closureAdmin(async req => {
+  const tenantId = Number(req.params.id);
+  const state = await closure.preview(tenantId);
+  const owner = await require('../config/database').getAsync('SELECT usuario_id FROM ResponsaveisCadastroArena WHERE arena_id=?', [tenantId]);
+  return { ...state, titular_id: owner?.usuario_id ?? null };
+}));
+router.post('/arenas/:id/titular-verificado', require('../middlewares/rateLimiter').recoveryLimiter, closureAdmin(closure.verifyLegacyOwner));
 
 router.get('/planos', saasController.getPlanosSaaS);
 router.put('/planos/:id', saasController.updatePlanoSaaS);

@@ -3,6 +3,7 @@ import { formatCourtPriceInput, parseCourtPrice } from "../../utils/courtPrice";
 import { ToastLayer } from "../../components/ToastLayer";
 import { TeamRecentActivity } from '../../components/TeamRecentActivity';
 import { ArenaPortalButton } from '../../components/ArenaPortalButton';
+import { ArenaClosure } from '../../components/admin/ArenaClosure';
 import React, { useState, useEffect, useCallback } from "react";
 import { apiFetch as fetch } from "../../utils/apiFetch";
 import { getStoredUser, clearSession } from "../../utils/session";
@@ -745,15 +746,15 @@ export function AdminConfiguracoesQuadras() {
 
   const handleDeleteUsuario = async () => {
     if (!editingUsuario) return;
-    if (!window.confirm(`Excluir ${editingUsuario.nome}?`)) return;
+    if (!window.confirm(`Remover o acesso de ${editingUsuario.nome} a esta arena?`)) return;
     try {
       const res = await fetch(`/api/usuarios/${editingUsuario.id}`, { method: "DELETE" });
-      if (!res.ok) throw new Error("Erro ao excluir");
-      showToast("Usuário removido.");
+      if (!res.ok) throw new Error((await res.json()).error || "Não foi possível remover o acesso.");
+      showToast("Acesso à arena removido.");
       setModalUsuarioOpen(false);
       loadUsuarios();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "Erro ao excluir");
+      showToast(err instanceof Error ? err.message : "Não foi possível remover o acesso.");
     }
   };
 
@@ -1732,6 +1733,7 @@ export function AdminConfiguracoesQuadras() {
 
           <div hidden={activeTab !== "arena"} className="flex-1 w-full min-w-0">
             <AdminArenaConfiguracoes />
+            {getStoredUser()?.perfil === 'Administrador' && <ArenaClosure />}
           </div>
 
           {/* Painel Usuários */}
@@ -3974,7 +3976,7 @@ export function AdminConfiguracoesQuadras() {
                     onClick={handleDeleteUsuario}
                     className="box-border h-[42px] px-[16px] flex flex-row items-center justify-center bg-[#FFF3F3] outline outline-1 outline-[#F7CACA] -outline-offset-1 rounded-[10px] text-[12px] text-[#B01F24] font-bold hover:bg-red-100 transition-colors cursor-pointer"
                   >
-                    Excluir
+                    Remover acesso
                   </button>
                 ) : (
                   <div />

@@ -24,6 +24,7 @@ async function isolatedService(t) {
   Object.assign(env, {
     NODE_ENV: 'production', PORT: '0', LISTEN_HOST: '127.0.0.1', TRUST_PROXY: '127.0.0.1/32',
     APP_DATA_DIR: path.join(cwd, 'banco'), UPLOADS_DIR: path.join(cwd, 'uploads'), BACKUP_DIR: path.join(cwd, 'backups'),
+    PRIVACY_JOURNAL_DIR: path.join(cwd, 'privacy'),
     FRONTEND_URL: origin, CORS_ALLOWED_ORIGINS: origin, JWT_SECRET: randomBytes(32).toString('hex'),
     SECRETS_ACTIVE_KEY_ID: 'fixture', SECRETS_KEYRING: JSON.stringify({ fixture: randomBytes(32).toString('hex') }),
     BOOTSTRAP_MASTER_EMAIL: 'master-operacao@example.test', BOOTSTRAP_MASTER_PASSWORD: randomBytes(16).toString('hex'),
@@ -33,7 +34,14 @@ async function isolatedService(t) {
   const runNode = (args, overrides) => exec(process.execPath, args, {
     cwd, env: { ...env, ...overrides }, windowsHide: true, timeout: 20000
   });
-  const run = (command, overrides, args = []) => runNode([path.join(root, command), ...args], overrides);
+  const run = async (command, overrides, args = []) => {
+    const result = await runNode([path.join(root, command), ...args], overrides);
+    if (command === 'backend/scripts/bootstrap_master.cjs' && /created/.test(result.stdout)) {
+      const source = path.join(overrides?.APP_DATA_DIR || env.APP_DATA_DIR, 'courtmanager.sqlite');
+      await runNode([path.join(root, 'backend/scripts/enroll_privacy.cjs'), '--current-database', source], overrides);
+    }
+    return result;
+  };
   const encryptFixture = async value => (await runNode([
     '-e', 'process.stdout.write(require(process.argv[1]).encrypt(process.argv[2]))',
     path.join(root, 'backend/src/utils/secretEncryption.js'), value

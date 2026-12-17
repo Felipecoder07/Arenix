@@ -27,6 +27,68 @@ function masterRequest(method, path) {
   return auth(request(app)[method](`/api/saas${path}`), master);
 }
 
+it.each([
+  ['America/Sao_Paulo', ['Antes da meia-noite local', 'Após a virada UTC', 'Antes da virada UTC', 'Início em São Paulo'], 1],
+  ['America/Manaus', ['Início do dia seguinte em São Paulo', 'Antes da meia-noite local', 'Após a virada UTC', 'Antes da virada UTC'], 2],
+  [undefined, ['Antes da virada UTC', 'Início em São Paulo', 'Dia anterior local'], 0],
+])('aplica o período da auditoria à lista, aos totais e à exportação em %s', async (zone, expected, financial) => {
+  const admin = await fixture.login(app, actors.admin);
+  await db.runAsync(`INSERT INTO LogsAuditoria(tenant_id,usuario_id,evento,detalhes,criado_em) VALUES
+    (1,1,'Status de Quadra','Dia anterior local','2025-12-16 02:59:59'),
+    (1,1,'Status de Quadra','Início em São Paulo','2025-12-16 03:00:00'),
+    (1,1,'Status de Quadra','Antes da virada UTC','2025-12-16 23:59:59'),
+    (1,1,'Pagamento Registrado','Após a virada UTC','2025-12-17 00:00:00'),
+    (1,1,'Status de Quadra','Antes da meia-noite local','2025-12-17 02:59:59'),
+    (1,1,'Pagamento Registrado','Início do dia seguinte em São Paulo','2025-12-17 03:00:00'),
+    (1,1,'Status de Quadra','Início do dia seguinte em Manaus','2025-12-17 04:00:00'),
+    (2,4,'Pagamento Registrado','Registro de outra arena','2025-12-17 00:15:00')`);
+  const period = { data_inicio: '2025-12-16', data_fim: '2025-12-16', ...(zone ? { fuso_horario: zone } : {}) };
+  const audit = query => auth(request(app).get('/api/auditoria'), admin).query({ ...period, ...query }).expect(200);
+  const { body } = await audit({});
+  expect(body.logs.map(row => row.detalhes)).toEqual(expected);
+  expect(body).toMatchObject({ totalRegistros: expected.length, totalPaginas: 1, estatisticas: {
+    total: expected.length, financeiro: financial, cadastrais: expected.length - financial,
+  } });
+  const filtered = { evento: 'Registro de pagamento', busca: 'Após a virada' };
+  const { body: onlyPayments } = await audit(filtered);
+  const { body: exported } = await audit({ ...filtered, exportar: 'true' });
+  expect(onlyPayments.logs.map(row => row.detalhes)).toEqual(zone ? ['Após a virada UTC'] : []);
+  expect(exported).toEqual(onlyPayments.logs);
+  expect(onlyPayments.estatisticas).toEqual(body.estatisticas);
+});
+
+it('mantém os limites do período ao paginar e durante a meia-noite pulada pelo horário de verão', async () => {
+  const admin = await fixture.login(app, actors.admin);
+  await db.runAsync(`WITH RECURSIVE sequencia(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM sequencia WHERE n<21)
+    INSERT INTO LogsAuditoria(tenant_id,usuario_id,evento,detalhes,criado_em)
+    SELECT 1,1,'Status de Quadra','Quadra ' || n,datetime('2018-11-04 03:00:00', '+' || (n-1) || ' seconds') FROM sequencia`);
+  await db.runAsync(`INSERT INTO LogsAuditoria(tenant_id,usuario_id,evento,detalhes,criado_em) VALUES
+    (1,1,'Status de Quadra','Antes do dia local','2018-11-04 02:59:59'),
+    (1,1,'Status de Quadra','Depois do dia local','2018-11-05 02:00:00')`);
+  const period = { data_inicio: '2018-11-04', data_fim: '2018-11-04', fuso_horario: 'America/Sao_Paulo' };
+  const audit = query => auth(request(app).get('/api/auditoria'), admin).query({ ...period, ...query }).expect(200);
+  const { body: first } = await audit({ pagina: 1 });
+  const { body: second } = await audit({ pagina: 2 });
+  const { body: exported } = await audit({ exportar: 'true' });
+  expect(first).toMatchObject({ totalRegistros: 21, totalPaginas: 2, paginaAtual: 1 });
+  expect(first.logs).toHaveLength(20);
+  expect(second.logs.map(row => row.detalhes)).toEqual(['Quadra 1']);
+  expect(exported).toEqual([...first.logs, ...second.logs]);
+  const { body: reversed } = await audit({ data_inicio: '2018-11-05' });
+  expect(reversed).toMatchObject({ logs: [], totalRegistros: 0 });
+  const { body: until } = await audit({ data_inicio: '' });
+  expect(until).toMatchObject({ totalRegistros: 22 });
+});
+
+it.each([
+  { fuso_horario: 'America/Inexistente' },
+  { fuso_horario: ['UTC', 'America/Sao_Paulo'] },
+  { data_inicio: '2026-02-30' },
+])('recusa parâmetros inválidos no filtro local de auditoria (%j)', async invalid => {
+  const admin = await fixture.login(app, actors.admin);
+  await auth(request(app).get('/api/auditoria'), admin).query({ fuso_horario: 'America/Sao_Paulo', ...invalid }).expect(400);
+});
+
 async function invoice(arena, gatewayRef = null) {
   const result = await db.runAsync(`INSERT INTO FaturasSaaS
     (tenant_id, plano_id, valor, status, data_vencimento, gateway_ref)

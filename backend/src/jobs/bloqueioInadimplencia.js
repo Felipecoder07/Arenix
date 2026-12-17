@@ -18,6 +18,7 @@ async function executarBloqueioInadimplencia() {
         JOIN FaturasSaaS f ON f.tenant_id = a.id
         WHERE a.status = 1
           AND a.plano_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM ArenaClosures c WHERE c.tenant_id=a.id)
           AND ${overdueInvoice}
       `, [diasTolerancia, hoje]);
 

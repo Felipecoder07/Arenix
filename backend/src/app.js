@@ -43,7 +43,8 @@ const uploadsDir = require('./config/runtimePaths').uploadsDir();
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
-app.use('/uploads', (req,res,next)=>{ if(!/^\/[a-zA-Z0-9_.-]+\.(jpg|jpeg|png|webp)$/.test(req.path)) return res.sendStatus(404); res.set('Content-Security-Policy', "default-src 'none'; sandbox"); next(); }, express.static(uploadsDir, {dotfiles:'deny',index:false}));
+app.use('/uploads', (req,res,next)=>{ if(!/^\/[a-zA-Z0-9_.-]+\.(jpg|jpeg|png|webp)$/.test(req.path)) return res.sendStatus(404); res.set('Content-Security-Policy', "default-src 'none'; sandbox"); next(); },
+  require('./services/privacyDeletion').denyUpload, express.static(uploadsDir, {dotfiles:'deny',index:false}));
 app.use('/athlete', express.static(path.join(__dirname, '../../tela cliente/dist')));
 app.use(express.static(path.join(__dirname, '../../frontend/dist')));
 

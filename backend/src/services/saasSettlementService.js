@@ -7,14 +7,42 @@ const { logArenaAuditEvent } = require('../utils/auditLogger');
 // Called inside the same transaction that records payment.
 async function aplicarPagamento(fatura) {
   const arena = await db.getAsync('SELECT * FROM Arenas WHERE id = ?', [fatura.tenant_id]);
+  if (fatura.cancelada_por_encerramento) {
+    await logArenaAuditEvent(arena.id, null, 'SaaS: Pagamento após cancelamento de fatura',
+      `Fatura #${fatura.id} paga após cancelamento. A cobrança exige conciliação.`);
+    return { arena_desbloqueada: false, plano_atualizado: false };
+  }
+  const closing = require('./arenaClosureService');
+  const closure = await closing.find(arena.id);
+  if ((closure && closing.reachedCutoff(closure)) || (arena.assinatura_encerra_em && arena.assinatura_encerra_em <= getTodayString())) {
+    return { arena_desbloqueada: false, plano_atualizado: false };
+  }
+  if (fatura.ajuste_valido_ate && fatura.ajuste_valido_ate <= getTodayString()) {
+    await db.runAsync('UPDATE FaturasSaaS SET cobertura_substituida_em=data_vencimento WHERE id=?', [fatura.id]);
+    await db.runAsync('UPDATE Arenas SET fatura_plano_pendente_id=NULL WHERE id=? AND fatura_plano_pendente_id=?',
+      [arena.id, fatura.id]);
+    await logArenaAuditEvent(arena.id, null, 'SaaS: Pagamento de upgrade fora da vigência',
+      `Fatura #${fatura.id} exige conciliação. O plano atual continua ativo.`);
+    return { arena_desbloqueada: false, plano_atualizado: false };
+  }
   let planoAtualizado = false;
   if (arena.status !== -1 && Number(arena.fatura_plano_pendente_id) === fatura.id) {
+    if (fatura.ajuste_plano === 'proporcional') {
+      await db.runAsync('UPDATE Arenas SET plano_id=?, fatura_plano_pendente_id=NULL WHERE id=?', [fatura.plano_id, arena.id]);
+      return { arena_desbloqueada: false, plano_atualizado: true };
+    }
     const inicio = getTodayString();
     const dia = Number(inicio.slice(8, 10));
     const fim = require('../utils/dateUtils').calcularProximaDataVencimento(inicio, dia, fatura.ciclo || 'mensal');
     // The full new cycle starts when payment is confirmed, even after Pix renewal.
     await db.runAsync('UPDATE FaturasSaaS SET data_vencimento = ?, periodo_fim = ? WHERE id = ?',
       [inicio, fim, fatura.id]);
+    if (fatura.ajuste_plano === 'novo_ciclo') {
+      await require('./saasCalendarService').congelarPeriodos(arena);
+      await db.runAsync(`UPDATE FaturasSaaS SET cobertura_substituida_em=?
+        WHERE tenant_id=? AND id<>? AND status='Paga' AND cobertura_substituida_em IS NULL AND
+          (periodo_fim>? OR data_vencimento>=?)`, [inicio, arena.id, fatura.id, inicio, inicio]);
+    }
     await db.runAsync(`UPDATE Arenas SET plano_id = ?, ciclo_cobranca = ?,
       dia_vencimento = ?, trial_expira_em = NULL, fatura_plano_pendente_id = NULL WHERE id = ?`,
     [fatura.plano_id, fatura.ciclo || 'mensal', dia, arena.id]);
@@ -64,6 +92,12 @@ async function registrarEstorno(gatewayRef, payment) {
     // Keep the reversal attached to this payment after manual regularization.
     // Replayed notifications must neither reopen the debt nor undo a new payment.
     if (String(fatura.gateway_estornado_ref) === String(gatewayRef)) return;
+    if (fatura.cancelada_por_encerramento) {
+      await db.runAsync("UPDATE FaturasSaaS SET status='Cancelada', data_pagamento=NULL, gateway_estornado_ref=? WHERE id=?",
+        [String(gatewayRef), fatura.id]);
+      await logArenaAuditEvent(fatura.tenant_id, null, 'SaaS: Estorno após cancelamento de fatura', `Fatura #${fatura.id}.`);
+      return;
+    }
     await db.runAsync("UPDATE FaturasSaaS SET status = 'Atrasada', data_pagamento = NULL, gateway_estornado_ref = ? WHERE id = ?", [String(gatewayRef), fatura.id]);
     // Preserve a manual/unknown block and never resurrect a deleted arena.
     const bloqueio = await db.runAsync(`UPDATE Arenas SET status = 0, motivo_bloqueio = 'estorno'

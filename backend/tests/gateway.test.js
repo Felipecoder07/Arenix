@@ -248,9 +248,13 @@ it('asks the provider to retry while a legacy account identity cannot be recover
 });
 it('card approval uses the same ledger as repeated notification',async()=>{
   const owner=await login(actors.owner);
-  respond(approvedPayment());
+  let payment;
+  provider.mockImplementationOnce(async (_url, options) => {
+    payment = approvedPayment({ external_reference: JSON.parse(options.body).external_reference, payment_type_id: 'credit_card', live_mode: true });
+    return { ok: true, json: async () => payment };
+  });
   expect((await charge(owner,{metodo:'Cartão',card_data:{token:'fixture-card',payment_method_id:'visa'}})).status).toBe(200);
-  respond(approvedPayment());
+  respond(payment);
   expect((await signedWebhook(app,991)).status).toBe(200);
   expect(await db.getAsync('SELECT COUNT(*) AS count,SUM(valor) AS total FROM Pagamentos')).toEqual({count:1,total:10000});
 });

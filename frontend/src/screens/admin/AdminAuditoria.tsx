@@ -212,6 +212,17 @@ export function AdminAuditoria() {
     return `${dia}/${mes}/${ano} · ${hora}:${min}`;
   };
 
+  const auditUrl = () => {
+    const url = new URL('/api/auditoria', window.location.origin);
+    url.searchParams.set('data_inicio', dataInicio);
+    url.searchParams.set('data_fim', dataFim);
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (zone) url.searchParams.set('fuso_horario', zone);
+    if (busca) url.searchParams.set('busca', busca);
+    if (evento) url.searchParams.set('evento', evento);
+    return url;
+  };
+
   const carregarLogs = useEventCallback(async (resetPage = false) => {
     setLoading(true);
     const targetPage = resetPage ? 1 : currentPage;
@@ -220,12 +231,8 @@ export function AdminAuditoria() {
     }
 
     try {
-      const url = new URL('/api/auditoria', window.location.origin);
-      url.searchParams.append('data_inicio', dataInicio);
-      url.searchParams.append('data_fim', dataFim);
-      url.searchParams.append('pagina', String(targetPage));
-      if (busca) url.searchParams.append('busca', busca);
-      if (evento) url.searchParams.append('evento', evento);
+      const url = auditUrl();
+      url.searchParams.set('pagina', String(targetPage));
 
       const res = await fetch(url.toString(), {
         headers: {},
@@ -283,12 +290,8 @@ export function AdminAuditoria() {
     setExporting(true);
 
     try {
-      const url = new URL('/api/auditoria', window.location.origin);
-      url.searchParams.append('data_inicio', dataInicio);
-      url.searchParams.append('data_fim', dataFim);
-      url.searchParams.append('exportar', 'true');
-      if (busca) url.searchParams.append('busca', busca);
-      if (evento) url.searchParams.append('evento', evento);
+      const url = auditUrl();
+      url.searchParams.set('exportar', 'true');
 
       const res = await fetch(url.toString(), {
         headers: {},

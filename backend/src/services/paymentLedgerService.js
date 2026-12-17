@@ -100,7 +100,9 @@ async function reverse(gatewayRef,refundedAmount) {
     const already=previous?Number(previous.response_json):0;
     if(desired<=already) return;
     let remaining=desired-already;
-    const allocations=await db.allAsync('SELECT * FROM PaymentAllocations WHERE gateway_ref=? ORDER BY reserva_id DESC',[gatewayRef]);
+    const allocations=await db.allAsync(`SELECT p.* FROM PaymentAllocations p WHERE p.gateway_ref=?
+      ORDER BY EXISTS (SELECT 1 FROM ArenaClosureReservations c WHERE c.reserva_id=p.reserva_id) DESC,
+        p.reserva_id DESC`,[gatewayRef]);
     const unallocated=Math.max(0,credit.amount_cents-already-allocations.reduce((sum,a)=>sum+a.amount_cents,0));
     remaining=Math.max(0,remaining-unallocated);
     for(const a of allocations) {

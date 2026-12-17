@@ -15,7 +15,8 @@ const login = async (req,res) => {
     if(typeof email!=='string'||typeof senha!=='string'||email.length>254||Buffer.byteLength(senha,'utf8')>72) return res.status(400).json({error:'Credenciais invalidas.'});
     const user=await db.getAsync('SELECT u.id, u.nome, u.email, u.senha_hash, u.perfil, u.ativo, u.activation_pending, u.tenant_id, u.two_factor_secret, a.nome AS arena_nome, a.slug AS arena_slug, a.status AS arena_status FROM Usuarios u LEFT JOIN Arenas a ON a.id=u.tenant_id WHERE LOWER(u.email)=?',[email.trim().toLowerCase()]);
     if(!user||!await bcrypt.compare(senha,user.senha_hash)) return res.status(401).json({error:'E-mail ou senha invalidos.'});
-    if(user.ativo!==1||user.activation_pending||user.arena_status===-1) return res.status(403).json({error:'Conta indisponivel.'});
+    if (req.accountOnly && !['Administrador', 'Gerente', 'Recepcionista'].includes(user.perfil)) return res.status(401).json({error:'E-mail ou senha invalidos.'});
+    if(user.ativo!==1||user.activation_pending||(!req.accountOnly && user.arena_status===-1)) return res.status(403).json({error:'Conta indisponivel.'});
     if(user.perfil==='Cliente'&&user.tenant_id) await require('../services/clientAccessService').membership(user,user.tenant_id,true);
     await issueSession(user,req,res);
     logAuditEvent(user.id,'Login', 'Sessao iniciada',req.ip);
@@ -24,31 +25,20 @@ const login = async (req,res) => {
 };
 const logout=async(req,res)=>{ await endSession(req,res); res.json({message:'Sessao encerrada.'}); };
 
-async function resolvePlanoId(planoReq) {
-  if (!planoReq) return 1;
-  const parsedId = Number.parseInt(planoReq, 10);
-  if (!Number.isNaN(parsedId)) {
-    const planoRow = await db.getAsync('SELECT id FROM PlanosSaaS WHERE id = ?', [parsedId]);
-    if (planoRow) return planoRow.id;
-  }
-  if (typeof planoReq === 'string') {
-    let searchName = planoReq.toLowerCase();
-    if (searchName === 'starter') searchName = 'basic';
-    const planoRow = await db.getAsync('SELECT id FROM PlanosSaaS WHERE LOWER(nome) = ?', [searchName]);
-    if (planoRow) return planoRow.id;
-  }
-  return 1;
-}
-
 async function handleRegisterCliente({nome,email,senha_hash,res}) {
   const result=await db.runAsync("INSERT INTO Usuarios(nome,email,senha_hash,perfil) VALUES(?,?,?,'Cliente')",[nome,email.trim().toLowerCase(),senha_hash]);
   res.status(201).json({message:'Cadastro realizado.',id:result.lastID});
 }
 
 async function handleRegisterAdministrador({ req, res, nome, email, senha_hash, arena_nome, telefone, arena_cidade, ip }) {
+  const { plano_id: planoId, ciclo, valor_confirmado_centavos: valor, trial_dias_confirmados: trial } = req.body;
+  if (!Number.isSafeInteger(planoId) || planoId <= 0 || !['mensal', 'anual'].includes(ciclo) ||
+      !Number.isSafeInteger(valor) || valor <= 0 || !Number.isInteger(trial) || trial < 0 || trial > 365) {
+    return res.status(400).json({ error: 'Selecione um plano e confirme o ciclo, o preço e o período de teste.' });
+  }
   const cadastro = await require('../services/arenaRegistrationService').cadastrarArena({
     nome: arena_nome || 'Arena de ' + nome, adminNome: nome, email, senhaHash: senha_hash,
-    telefone, endereco: arena_cidade, planoId: await resolvePlanoId(req.body.plano || req.body.plano_id)
+    telefone, endereco: arena_cidade, planoId, ofertaConfirmada: { ciclo, valor, trial },
   });
   logAuditEvent(cadastro.usuarioId, 'Cadastro Administrador', 'Arena ID: ' + cadastro.tenantId, ip);
   res.status(201).json({ message: 'Cadastro de arena realizado com sucesso!' });
@@ -79,6 +69,11 @@ const register = async (req, res) => {
     }
     return await handleRegisterAdministrador({ req, res, nome, email, senha_hash, perfil, arena_nome, telefone, arena_cidade, ip });
   } catch (error) {
+    if (['SIGNUP_TRIAL_CHANGED', 'SIGNUP_PRICE_CHANGED', 'SIGNUP_OFFER_UNAVAILABLE'].includes(error.code)) {
+      return res.status(409).set('Cache-Control', 'no-store').json({
+        code: error.code, error: require('../utils/security').publicError(error), trial_dias: error.diasTrial, plano: error.plano,
+      });
+    }
     if (error.status) return res.status(error.status).json({ error: require('../utils/security').publicError(error) });
     if (error.message?.includes('UNIQUE')) return res.status(400).json({ error: 'E-mail ja cadastrado.' });
     res.status(500).json({ error: 'Erro interno durante o cadastro.' });

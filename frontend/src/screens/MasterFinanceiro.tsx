@@ -8,6 +8,7 @@ import { exportMasterCsv } from '../utils/masterExport';
 import { MasterRevenueChart } from '../components/MasterRevenueChart';
 import { MasterInvoiceReconciliation } from '../components/MasterInvoiceReconciliation';
 import { formatBRL, formatDate } from '../data/mock';
+import { annualEquivalentFromDiscount, annualPricing } from '../utils/annualPricing';
 
 async function readFinanceData(path: string) {
   const response = await fetch(`/api/saas/${path}`);
@@ -18,6 +19,8 @@ async function readFinanceData(path: string) {
 export function MasterFinanceiro() {
   const [billingPolicy, setBillingPolicy] = useState<{ days: number; today: string } | null>(null);
   const [editPlan, setEditPlan] = useState<(Omit<SaaSPlan, 'valor_mensal' | 'valor_anual'> & { valor_mensal: string; valor_anual: string }) | null>(null);
+  const [discountInput, setDiscountInput] = useState('');
+  const [discountError, setDiscountError] = useState('');
   const [planos, setPlanos] = useState<SaaSPlan[]>([]);
   const [faturas, setFaturas] = useState<SaaSInvoice[]>([]);
   const [filtroStatus, setFiltroStatus] = useState<string>('todas');
@@ -54,6 +57,23 @@ export function MasterFinanceiro() {
     const clean = value.replace(/\./g, '').replace(',', '.');
     return Number.parseFloat(clean) || 0;
   };
+
+  const monthlyCents = Math.round(parseCurrencyToFloat(editPlan?.valor_mensal ?? '') * 100);
+  const annualEquivalentCents = Math.round(parseCurrencyToFloat(editPlan?.valor_anual ?? '') * 100);
+  const pricePreview = annualPricing(monthlyCents, annualEquivalentCents);
+  const showAnnualPricing = editPlan && !/^(enterprise|empresa)$/i.test(editPlan.nome.trim())
+    && (monthlyCents > 0 || annualEquivalentCents > 0);
+
+  function applyAnnualDiscount() {
+    if (!editPlan) return;
+    const annualCents = annualEquivalentFromDiscount(monthlyCents, discountInput);
+    if (annualCents === null) {
+      setDiscountError('Informe um desconto de 0% a menos de 100%, com até duas casas decimais, que deixe o valor de pelo menos R$ 0,01 por mês.');
+      return;
+    }
+    setDiscountError('');
+    setEditPlan({ ...editPlan, valor_anual: formatFloatToCurrencyInput(annualCents / 100) });
+  }
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -214,14 +234,15 @@ export function MasterFinanceiro() {
                       )}
                     </div>
                   </div>
-                  <Button size="sm" variant="ghost" onClick={() => setEditPlan({
-                    id: p.id,
-                    nome: p.nome,
-                    valor_mensal: formatFloatToCurrencyInput(p.valor_mensal),
-                    valor_anual: formatFloatToCurrencyInput(p.valor_anual || 0),
-                    max_quadras: p.max_quadras,
-                    max_usuarios: p.max_usuarios
-                  })}><Pencil size={13} /> Editar</Button>
+                  <Button size="sm" variant="ghost" onClick={() => {
+                    setDiscountInput('');
+                    setDiscountError('');
+                    setEditPlan({
+                      ...p,
+                      valor_mensal: formatFloatToCurrencyInput(p.valor_mensal),
+                      valor_anual: formatFloatToCurrencyInput(p.valor_anual || 0),
+                    });
+                  }}><Pencil size={13} /> Editar</Button>
                 </div>
                 <div className="master-plan-limits"><span>{p.max_quadras} quadras</span><span>{p.max_usuarios} usuários</span></div>
               </Card>
@@ -356,10 +377,13 @@ export function MasterFinanceiro() {
                 <Input 
                   type="text" 
                   value={editPlan.valor_mensal} 
-                  onChange={(e) => setEditPlan({ ...editPlan, valor_mensal: formatCurrencyInput(e.target.value) })}
+                  onChange={(e) => {
+                    setDiscountError('');
+                    setEditPlan({ ...editPlan, valor_mensal: formatCurrencyInput(e.target.value) });
+                  }}
                 />
               </Field>
-              <Field label="Preço anual (R$)">
+              <Field label="Valor por mês no plano anual (R$)">
                 <Input 
                   type="text" 
                   value={editPlan.valor_anual} 
@@ -368,8 +392,46 @@ export function MasterFinanceiro() {
               </Field>
             </div>
             <p className="text-[11px] text-muted -mt-2">
-              💡 Digite <strong>0,00</strong> em ambos os preços para marcar o plano como <strong>Sob consulta</strong> (múltiplas unidades).
+              Use <strong>0,00</strong> nos dois preços para deixar o plano sob consulta.
             </p>
+            {showAnnualPricing && (
+              <div className="space-y-3 rounded-xl border border-border-passive bg-cream/40 p-3 sm:p-4">
+                {monthlyCents > 0 && (
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="min-w-[150px] flex-1">
+                      <Field label="Calcular pelo desconto (%)">
+                        <Input type="text" inputMode="decimal" placeholder="Ex. 20"
+                          value={discountInput} aria-invalid={!!discountError}
+                          aria-describedby={discountError ? 'annual-discount-error' : undefined}
+                          onChange={(event) => {
+                            setDiscountInput(event.target.value);
+                            setDiscountError('');
+                          }}
+                        />
+                      </Field>
+                    </div>
+                    <Button type="button" variant="secondary" onClick={applyAnnualDiscount}>Aplicar desconto</Button>
+                  </div>
+                )}
+                {discountError && <p id="annual-discount-error" role="alert" className="text-xs text-danger">{discountError}</p>}
+                <dl aria-live="polite" className="grid grid-cols-2 gap-3 text-sm">
+                  <div>
+                    <dt className="text-xs text-muted">Total cobrado por ano</dt>
+                    <dd className="font-semibold text-charcoal tabular-nums">
+                      {annualEquivalentCents > 0 ? formatBRL(pricePreview.total / 100) : 'Indisponível'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted">Economia em 12 meses</dt>
+                    <dd className="font-semibold text-charcoal tabular-nums">
+                      {pricePreview.savings > 0
+                        ? <>{formatBRL(pricePreview.savings / 100)}{pricePreview.discount && ` (${pricePreview.discount})`}</>
+                        : '—'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-4">
               <Field label="Limite de quadras">
                 <Input 

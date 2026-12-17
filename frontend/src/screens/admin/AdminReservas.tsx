@@ -72,6 +72,7 @@ interface Reserva {
   status_pagamento: string;
   valor_total: number;
   valor_pago: number;
+  desconto?: number;
   total_pago?: number;
   observacoes?: string;
   data_reserva: string;
@@ -488,6 +489,11 @@ export function AdminReservas() {
   const [pagValor, setPagValor] = useState('');
   const [pagDesconto, setPagDesconto] = useState('');
   const [pagMetodo, setPagMetodo] = useState('');
+  const [pagamentoEmCurso, setPagamentoEmCurso] = useState(false);
+  const pagamentoManual = useRef<{ body: string; key: string; pending: boolean } | null>(null);
+  const descontoNumerico = pagDesconto ? parseCurrencyToFloat(pagDesconto) : 0;
+  const podeDescontar = user?.perfil === 'Administrador' || user?.perfil === 'Gerente';
+  const meioOnline = pagMetodo === 'Pix Online (Gateway)' || pagMetodo === 'Cartão (Maquineta Online)';
   const [pagData, setPagData] = useState('');
 
   const [estValor, setEstValor] = useState('');
@@ -1139,12 +1145,17 @@ export function AdminReservas() {
   };
 
   const handleConfirmarPagamento = async () => {
+    if (pagamentoManual.current?.pending) return;
     if (!selectedReserva || !pagValor || !pagMetodo) {
       showToast('Preencha os campos obrigatórios de pagamento.', 'error');
       return;
     }
 
     const valorNumerico = parseCurrencyToFloat(pagValor);
+    if (meioOnline && descontoNumerico > 0) {
+      showToast('Remova o desconto para iniciar uma cobrança online.', 'error');
+      return;
+    }
 
     if (pagMetodo === 'Pix Online (Gateway)') {
       try {
@@ -1198,27 +1209,36 @@ export function AdminReservas() {
       return;
     }
 
+    const body = JSON.stringify({
+      reserva_id: selectedReserva.id, valor: valorNumerico, desconto: podeDescontar ? descontoNumerico : 0, metodo: pagMetodo,
+    });
+    if (pagamentoManual.current?.body !== body) {
+      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+      pagamentoManual.current = { body, key, pending: false };
+    }
+    const operation = pagamentoManual.current;
+    operation.pending = true;
+    setPagamentoEmCurso(true);
     try {
       const res = await fetch('/api/pagamentos', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          reserva_id: selectedReserva.id,
-          valor: valorNumerico,
-          desconto: pagDesconto ? parseCurrencyToFloat(pagDesconto) : 0,
-          metodo: pagMetodo,
-        }),
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operation.key },
+        body,
       });
 
       const dataJson = await res.json();
       if (!res.ok) throw new Error(dataJson.error || 'Erro ao registrar pagamento');
 
+      pagamentoManual.current = null;
       showToast('Pagamento registrado com sucesso!', 'success');
       setActiveModal(null);
       setSelectedReserva(null);
       fetchGrade();
     } catch (e) {
       showToast(errorMessage(e), 'error');
+    } finally {
+      operation.pending = false;
+      setPagamentoEmCurso(false);
     }
   };
 
@@ -2893,6 +2913,12 @@ export function AdminReservas() {
                   {formatCurrency(selectedReserva.valor_pago)}
                 </span>
               </div>
+              {!!selectedReserva.desconto && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                  <span>Desconto aplicado</span>
+                  <strong>{formatCurrency(selectedReserva.desconto)}</strong>
+                </div>
+              )}
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: '13px', color: 'var(--muted)' }}>Saldo Devedor</span>
                 <span style={{ fontSize: '13px', color: 'var(--danger)', fontWeight: 600 }}>
@@ -3051,29 +3077,31 @@ export function AdminReservas() {
                     id="pag-valor"
                     placeholder="0,00"
                     value={pagValor}
+                    disabled={pagamentoEmCurso}
                     onChange={(e) => setPagValor(formatCurrencyInput(e.target.value))}
                     required
                   />
                 </div>
-                <div className="form-group">
+                {podeDescontar && <div className="form-group">
                   <label htmlFor="pag-desconto">Desconto (R$)</label>
                   <input
                     type="text"
                     id="pag-desconto"
                     placeholder="Opcional"
                     value={pagDesconto}
+                    disabled={meioOnline || pagamentoEmCurso}
                     onChange={(e) => setPagDesconto(formatCurrencyInput(e.target.value))}
                   />
-                </div>
+                </div>}
               </div>
 
               <div className="form-group">
                 <label htmlFor="pag-metodo">Método de pagamento *</label>
-                <select id="pag-metodo" value={pagMetodo} onChange={(e) => setPagMetodo(e.target.value)} required>
+                <select id="pag-metodo" value={pagMetodo} onChange={(e) => setPagMetodo(e.target.value)} disabled={pagamentoEmCurso} required>
                   <option value="">Selecione</option>
                   <option value="Pix">Pix (Manual)</option>
-                  <option value="Pix Online (Gateway)">Pix Online (Gateway)</option>
-                  <option value="Cartão (Maquineta Online)">Cartão (Maquineta Online)</option>
+                  <option value="Pix Online (Gateway)" disabled={descontoNumerico > 0}>Pix Online (Gateway)</option>
+                  <option value="Cartão (Maquineta Online)" disabled={descontoNumerico > 0}>Cartão (Maquineta Online)</option>
                   <option value="Dinheiro">Dinheiro</option>
                   <option value="Cartão de Crédito">Cartão de Crédito</option>
                   <option value="Cartão de Débito">Cartão de Débito</option>
@@ -3093,10 +3121,10 @@ export function AdminReservas() {
               </div>
             </div>
             <div className="modal-footer">
-              <button className="btn-ghost" onClick={() => setActiveModal('detalhe-reserva')}>
+              <button className="btn-ghost" disabled={pagamentoEmCurso} onClick={() => setActiveModal('detalhe-reserva')}>
                 Cancelar
               </button>
-              <button className="btn-primary" onClick={handleConfirmarPagamento}>
+              <button className="btn-primary" disabled={pagamentoEmCurso} onClick={handleConfirmarPagamento}>
                 Confirmar Pagamento
               </button>
             </div>

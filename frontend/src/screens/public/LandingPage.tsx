@@ -2,6 +2,9 @@ import { useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { enterpriseContactUrl } from '../../utils/commercialContact';
 import { privacyPolicyUrl, termsOfUseUrl } from '../../utils/publicLegalLinks';
+import { diasDeTrial, useCommercialSignup } from '../../hooks/useCommercialSignup';
+import { cyclePrice, formatPrice, useSignupCatalog } from '../../hooks/useSignupCatalog';
+import { annualPricing } from '../../utils/annualPricing';
 import '../../assets/css/landing-balls.css';
 
 // Ícones inline
@@ -32,6 +35,7 @@ interface PricingPlan {
   features: string[];
   ctaText: string;
   highlighted?: boolean;
+  discount?: string | null;
 }
 
 const FEATURES: FeatureCard[] = [
@@ -43,11 +47,16 @@ const FEATURES: FeatureCard[] = [
   { label: 'CONTROLE', title: 'Auditoria e ajustes', description: 'Visualize ações importantes e configure quadras, horários e permissões.', badge: 'Mais segurança e controle' },
 ];
 
-const PLANS: PricingPlan[] = [
-  { name: 'Básico', price: 'R$ 49,99', period: '/mês · até 3 quadras', features: ['Reservas e pagamentos', 'Painel de controle básico', '3 usuários internos', 'Lembretes via e-mail'], ctaText: 'Começar grátis' },
-  { name: 'Pro', price: 'R$ 79,99', period: '/mês · até 10 quadras', features: ['Tudo do Básico', 'Relatórios completos', '10 usuários internos', 'Auditoria e logs', 'Gestão de mensalistas', 'Suporte prioritário'], ctaText: 'Começar grátis', highlighted: true },
-  { name: 'Empresa', price: 'Sob consulta', period: 'por unidade', features: ['Tudo do Pro', 'Múltiplas arenas', 'Precificação dinâmica', 'Integrações via API', 'SLA dedicado'], ctaText: 'Falar com vendas' },
-];
+const PLAN_FEATURES: Record<string, string[]> = {
+  Basic: ['Reservas e pagamentos', 'Painel de controle básico', 'Lembretes via e-mail'],
+  Pro: ['Tudo do Básico', 'Relatórios completos', 'Auditoria e logs', 'Gestão de mensalistas', 'Suporte prioritário'],
+};
+
+const ENTERPRISE_PLAN: PricingPlan = {
+  name: 'Empresa', price: 'Sob consulta', period: 'por unidade',
+  features: ['Tudo do Pro', 'Múltiplas arenas', 'Precificação dinâmica', 'Integrações via API', 'SLA dedicado'],
+  ctaText: 'Falar com vendas',
+};
 
 const CLUB_LOGOS = ['ARENA 7', 'CLUBE 300', 'RAQUETARIA', 'VIVA SPORT', 'BOLA NA REDE'];
 const STATS = [
@@ -331,14 +340,8 @@ function FeatureCardComp({ f }: { f: FeatureCard }) {
   );
 }
 
-function PricingCard({ plan, annual, onAction }: { plan: PricingPlan; annual: boolean; onAction: () => void }) {
+function PricingCard({ plan, onAction }: { plan: PricingPlan; onAction: () => void }) {
   const hi = plan.highlighted;
-  const price = () => {
-    if (plan.price === 'Sob consulta') return plan.price;
-    if (!annual) return plan.price;
-    const v = parseFloat(plan.price.replace('R$ ', '').replace(',', '.')) * 0.8;
-    return `R$ ${v.toFixed(2).replace('.', ',')}`;
-  };
   return (
     <div className="pricing-card" tabIndex={0}>
       <style>{`
@@ -366,8 +369,15 @@ function PricingCard({ plan, annual, onAction }: { plan: PricingPlan; annual: bo
         </div>
       )}
       <span className="pc-name">{plan.name}</span>
-      <span className="pc-price" style={{ fontSize: plan.price === 'Sob consulta' ? 36 : 42 }}>{price()}</span>
-      <span className="pc-period">{annual && plan.price !== 'Sob consulta' ? plan.period + ' (anual)' : plan.period}</span>
+      <span className="pc-price" style={{ fontSize: plan.price === 'Sob consulta' ? 36 : 42 }}>{plan.price}</span>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="pc-period">{plan.period}</span>
+        {plan.discount && (
+          <span className="rounded-full bg-[#233E29] px-2 py-1 text-[11px] font-bold leading-none text-[#C8F04B]">
+            {plan.discount} de economia
+          </span>
+        )}
+      </div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
         {plan.features.map((feat) => (
           <div key={feat} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -387,6 +397,20 @@ function PricingCard({ plan, annual, onAction }: { plan: PricingPlan; annual: bo
 export function LandingPage() {
   const navigate = useNavigate();
   const [annual, setAnnual] = useState(false);
+  const cycle = annual ? 'anual' : 'mensal';
+  const { catalog, retry: retryCatalog } = useSignupCatalog();
+  const plans = catalog.status === 'ready' ? catalog.plans : [];
+  const annualOffers = plans.filter(p => cyclePrice(p, 'anual') > 0)
+    .map(p => annualPricing(cyclePrice(p, 'mensal'), cyclePrice(p, 'anual') / 12));
+  const bestDiscount = annualOffers.reduce<(typeof annualOffers)[number] | null>((best, offer) =>
+    !best || offer.savings * best.total > best.savings * offer.total ? offer : best, null)?.discount;
+  const annualBadge = bestDiscount && (annualOffers.every(offer => offer.discount === bestDiscount)
+    ? `-${bestDiscount}`
+    : `Até ${bestDiscount}`);
+  const { availability, retry } = useCommercialSignup();
+  const trialDays = availability.status === 'open' ? availability.trialDays : 0;
+  const trialLabel = trialDays > 0 ? `${diasDeTrial(trialDays)} grátis` : null;
+  const signupLabel = trialLabel ? 'Começar grátis' : 'Criar conta';
 
   return (
     <div style={{ background: '#0B130F', minHeight: '100vh', width: '100%', display: 'flex', flexDirection: 'column', fontFamily: 'Inter, system-ui, sans-serif', overflowX: 'hidden', position: 'relative' }}>
@@ -415,7 +439,7 @@ export function LandingPage() {
               Entrar
             </button>
             <button onClick={() => navigate('/cadastro')} style={{ padding: '12px 24px', background: '#C8F04B', color: '#0E1512', fontSize: 14, fontWeight: 700, borderRadius: 9999, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'Inter, sans-serif' }}>
-              Começar grátis
+              {signupLabel}
             </button>
           </div>
         </div>
@@ -440,14 +464,22 @@ export function LandingPage() {
           </p>
           <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
             <button onClick={() => navigate('/cadastro')} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '16px 34px', background: '#C8F04B', color: '#0E1512', fontSize: 16, fontWeight: 700, borderRadius: 12, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'Inter, sans-serif' }}>
-              Testar 14 dias grátis
+              {trialLabel ? `Testar ${trialLabel}` : signupLabel}
             </button>
             <button onClick={() => navigate('/login')} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '16px 34px', background: 'transparent', color: '#F2F6F0', fontSize: 16, fontWeight: 600, borderRadius: 12, outline: '1px solid #203B2B', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'Inter, sans-serif' }}>
               <IconPlay />
               Ver demonstração
             </button>
           </div>
-          <span style={{ fontSize: 13, color: '#8E9F94', fontFamily: 'Inter, sans-serif', marginTop: -6 }}>Sem cartão de crédito · Cancele quando quiser</span>
+          <div style={{ fontSize: 13, color: '#8E9F94', marginTop: -6 }}>
+            {availability.status === 'open' && (trialLabel ? 'Sem cartão de crédito · Cancele quando quiser' : 'O primeiro pagamento libera o acesso.')}
+            {availability.status === 'closed' && <span role="status">O cadastro de novas arenas está fechado no momento.</span>}
+            {availability.status === 'loading' && <span role="status">Consultando a oferta de cadastro…</span>}
+            {availability.status === 'error' && <>
+              <span role="alert">Não foi possível verificar a oferta de cadastro.</span>{' '}
+              <button type="button" onClick={retry} className="font-semibold text-white underline">Tentar novamente</button>
+            </>}
+          </div>
           
           <div style={{ marginTop: 12, width: '100%', display: 'flex', justifyContent: 'center' }}>
             <DashboardPreview />
@@ -523,31 +555,47 @@ export function LandingPage() {
           <span style={{ fontSize: 11, color: '#C8F04B', fontWeight: 700, letterSpacing: '2px', fontFamily: 'Inter, sans-serif' }}>PLANOS</span>
           <h2 style={{ fontSize: 48, color: '#F2F6F0', fontWeight: 700, fontFamily: "'Space Grotesk', sans-serif", whiteSpace: 'nowrap', margin: 0 }}>Simples e transparente</h2>
           <p style={{ fontSize: 16, lineHeight: '24px', color: '#8E9F94', textAlign: 'center', maxWidth: 560, margin: 0, fontFamily: 'Inter, sans-serif' }}>Sem taxas por reserva. Sem surpresas. Cancele quando quiser.</p>
-          <div style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 6, padding: 4, background: '#122019', outline: '1px solid #1E3327', borderRadius: 9999, marginTop: 8 }}>
-            <button onClick={() => setAnnual(false)} style={{ height: 36, padding: '0 20px', borderRadius: 9999, background: !annual ? '#C8F04B' : 'transparent', color: !annual ? '#0E1512' : '#8E9F94', fontSize: 13, fontWeight: 800, fontFamily: 'Inter, sans-serif', border: 'none', cursor: 'pointer' }}>Mensal</button>
-            <button onClick={() => setAnnual(true)} style={{ height: 36, padding: '0 16px', display: 'flex', alignItems: 'center', gap: 7, borderRadius: 9999, background: annual ? '#C8F04B' : 'transparent', color: annual ? '#0E1512' : '#8E9F94', fontSize: 13, fontWeight: 600, fontFamily: 'Inter, sans-serif', border: 'none', cursor: 'pointer' }}>
-              Anual
-              <span style={{ fontSize: 10, fontWeight: 800, padding: '3px 8px', background: annual ? '#0E1512' : '#1D3B2C', color: '#C8F04B', borderRadius: 9999 }}>-20%</span>
+          <div role="group" aria-label="Ciclo de cobrança" style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 6, padding: 4, background: '#122019', outline: '1px solid #1E3327', borderRadius: 9999, marginTop: 8 }}>
+            <button aria-pressed={!annual} onClick={() => setAnnual(false)} style={{ height: 36, padding: '0 20px', borderRadius: 9999, background: !annual ? '#C8F04B' : 'transparent', color: !annual ? '#0E1512' : '#8E9F94', fontSize: 13, fontWeight: 800, fontFamily: 'Inter, sans-serif', border: 'none', cursor: 'pointer' }}>Mensal</button>
+            <button aria-pressed={annual} onClick={() => setAnnual(true)} style={{ height: 36, padding: '0 16px', display: 'flex', alignItems: 'center', gap: 7, borderRadius: 9999, background: annual ? '#C8F04B' : 'transparent', color: annual ? '#0E1512' : '#8E9F94', fontSize: 13, fontWeight: 600, fontFamily: 'Inter, sans-serif', border: 'none', cursor: 'pointer' }}>
+              Anual{' '}
+              {annualBadge && (
+                <span className={`whitespace-nowrap rounded-full px-2 py-1 text-[10px] font-extrabold leading-none text-[#C8F04B] ${annual ? 'bg-[#0E1512]' : 'bg-[#233E29]'}`}>
+                  {annualBadge}
+                </span>
+              )}
             </button>
           </div>
-          <div style={{ width: '100%', height: 500, display: 'flex', flexDirection: 'row', gap: 20, marginTop: 16 }}>
-            {PLANS.map((p) => (
+          {catalog.status === 'loading' && <p style={{ color: '#A0B2A7' }}>Consultando planos…</p>}
+          {catalog.status === 'error' && (
+            <p role="alert" style={{ color: '#A0B2A7' }}>
+              Não foi possível carregar o catálogo. <button type="button" onClick={retryCatalog}>Tentar novamente</button>
+            </p>
+          )}
+          <div style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 270px), 1fr))', gap: 20, marginTop: 16 }}>
+            {plans.filter(p => cyclePrice(p, cycle) > 0).map(p => (
               <PricingCard
-                key={p.name}
-                plan={p}
-                annual={annual}
-                onAction={() => {
-                  if (p.name === 'Empresa') {
-                    window.open(enterpriseContactUrl, '_blank');
-                  } else {
-                    navigate('/cadastro');
-                  }
+                key={p.id}
+                plan={{
+                  name: p.nome === 'Basic' ? 'Básico' : p.nome,
+                  price: formatPrice(cyclePrice(p, cycle)),
+                  period: annual ? `por ano · equivalente a ${formatPrice(cyclePrice(p, cycle) / 12)}/mês` : 'por mês',
+                  discount: annual ? annualPricing(cyclePrice(p, 'mensal'), cyclePrice(p, 'anual') / 12).discount : null,
+                  features: [
+                    p.max_quadras > 0 ? `Até ${p.max_quadras} quadras` : 'Quadras ilimitadas',
+                    p.max_usuarios > 0 ? `Até ${p.max_usuarios} usuários internos` : 'Usuários internos ilimitados',
+                    ...(PLAN_FEATURES[p.nome] ?? []),
+                  ],
+                  ctaText: signupLabel,
+                  highlighted: p.nome === 'Pro',
                 }}
+                onAction={() => navigate(`/cadastro?plano=${p.id}&ciclo=${cycle}`)}
               />
             ))}
+            <PricingCard plan={ENTERPRISE_PLAN} onAction={() => window.open(enterpriseContactUrl, '_blank')} />
           </div>
           <p style={{ fontSize: 13, color: '#8E9F94', textAlign: 'center', margin: '24px 0 0', fontFamily: 'Inter, sans-serif' }}>
-            Todos os planos incluem 14 dias grátis. Sem fidelidade. Cancele direto pelo painel.
+            {trialLabel && `Cadastros online incluem ${trialLabel}. `}Sem fidelidade. Cancele direto pelo painel.
           </p>
         </div>
       </section>
@@ -570,11 +618,11 @@ export function LandingPage() {
             Pronto para organizar sua arena?
           </h2>
           <p style={{ fontSize: 17, lineHeight: '28px', color: '#8E9F94', maxWidth: 540, margin: 0, fontFamily: 'Inter, sans-serif' }}>
-            Cadastre-se em 2 minutos e experimente gratuitamente por 14 dias. Sem cartão de crédito.
+            {trialLabel ? `Cadastre-se e teste por ${trialLabel}.` : 'Consulte as condições de cadastro da sua arena.'}
           </p>
           <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginTop: 14 }}>
             <button onClick={() => navigate('/cadastro')} style={{ padding: '16px 36px', background: '#C8F04B', color: '#0E1512', fontSize: 15, fontWeight: 700, borderRadius: 12, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'Inter, sans-serif' }}>
-              Criar conta grátis
+              {signupLabel}
             </button>
             <button onClick={() => window.open(enterpriseContactUrl, '_blank')} style={{ padding: '16px 36px', background: 'transparent', color: '#F2F6F0', fontSize: 15, fontWeight: 600, borderRadius: 12, outline: '1px solid #203B2B', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'Inter, sans-serif' }}>
               Falar com vendas

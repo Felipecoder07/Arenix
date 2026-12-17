@@ -1,6 +1,6 @@
-import { apiFetch as fetch, logout } from './utils/apiFetch';
+import { apiFetch as fetch, clearLocalSession, logout } from './utils/apiFetch';
 import { usePixRecovery } from './hooks/usePixRecovery';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Court, Slot, ReservationInput, ArenaInfo } from './types';
 import ArenaHeader from './components/ArenaHeader';
 import CourtSelector from './components/CourtSelector';
@@ -189,7 +189,11 @@ export default function App() {
 
   // Modais e Drawers
   const [loginOpen, setLoginOpen] = useState(false);
+  const [recoveryEmail, setRecoveryEmail] = useState<string>();
+  const [accountNotice, setAccountNotice] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const checkoutTriggerRef = useRef<HTMLButtonElement>(null);
+  const restoreCheckoutFocus = useRef(false);
   const [pixOpen, setPixOpen] = useState(false);
   const [cardPaymentResult, setCardPaymentResult] = useState<{ reservationId: number; status: string } | null>(null);
   const [reservation, setReservation] = useState<ReservationInput | null>(null);
@@ -197,6 +201,13 @@ export default function App() {
   const [myResOpen, setMyResOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [paymentNotConfigured, setPaymentNotConfigured] = useState<{ telefone: string | null } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!drawerOpen && restoreCheckoutFocus.current) {
+      restoreCheckoutFocus.current = false;
+      checkoutTriggerRef.current?.focus({ preventScroll: true });
+    }
+  }, [drawerOpen]);
 
   // 1.1 Validar Token e Sincronizar Perfil do Atleta em Background
   useEffect(() => {
@@ -546,6 +557,7 @@ export default function App() {
 
   const step = drawerOpen ? 2 : pixOpen ? 3 : selectedSlots.length > 0 ? 1 : 0;
   const totalPrice = useMemo(() => selectedSlots.reduce((acc, s) => acc + s.price, 0), [selectedSlots]);
+  const arenaName = arena?.name || 'Arena';
 
   // Escolha / Troca de Modalidade Esportiva
   const handleChooseSport = (sportName: string) => {
@@ -633,13 +645,20 @@ export default function App() {
     localStorage.setItem('athlete_profile', JSON.stringify(userSession));
 
     setLoginOpen(false);
+    setRecoveryEmail(undefined);
+    setAccountNotice('');
+  };
+
+  const clearAthleteSession = () => {
+    clearLocalSession();
+    setAthlete(null);
+    setProfileOpen(false);
+    setMyResOpen(false);
   };
 
   const handleLogout = async () => {
     try { await logout(); } catch { window.alert('Não foi possível encerrar a sessão. Tente novamente.'); return; }
-    setAthlete(null);
-    localStorage.removeItem('athlete_profile');
-    setProfileOpen(false);
+    clearAthleteSession();
   };
 
   // Confirmar Agendamento de Múltiplos Horários via Backend Pix
@@ -854,6 +873,11 @@ export default function App() {
         onMyProfile={() => setProfileOpen(true)}
         onLogin={() => setLoginOpen(true)}
       />
+      {accountNotice && (
+        <p role="status" className="mx-4 my-2 rounded-xl border border-edge bg-card px-3 py-2 text-sm text-charcoal">
+          {accountNotice}
+        </p>
+      )}
 
       <StepIndicator total={4} current={step} />
 
@@ -1006,6 +1030,7 @@ export default function App() {
             </div>
 
             <button
+              ref={checkoutTriggerRef}
               onClick={handleProceedCheckout}
               className="tap flex items-center gap-2 bg-available-text text-white font-bold px-5 h-12 rounded-2xl shadow-soft active:scale-[0.98] transition text-sm"
             >
@@ -1021,12 +1046,17 @@ export default function App() {
         <LoginScreen
           arena={arena!}
           slug={slug}
+          recoveryEmail={recoveryEmail}
           onAuthed={handleAuthed}
-          onClose={() => setLoginOpen(false)}
-          onGuestCheckout={() => {
+          onPasswordReset={recoveryEmail !== undefined ? clearAthleteSession : undefined}
+          onClose={() => {
+            setRecoveryEmail(undefined);
+            setLoginOpen(false);
+          }}
+          onGuestCheckout={recoveryEmail === undefined ? () => {
             setLoginOpen(false);
             setDrawerOpen(true);
-          }}
+          } : undefined}
         />
       )}
 
@@ -1073,7 +1103,7 @@ export default function App() {
             <div className="p-4 rounded-2xl bg-[#faf8f5] border border-edge flex flex-col gap-3">
               <div className="flex items-center justify-between text-xs">
                 <div>
-                  <span className="font-bold text-charcoal text-sm block">{arena?.nome || 'Arena'}</span>
+                  <span className="font-bold text-charcoal text-sm block">{arenaName}</span>
                   {arena?.endereco && (
                     <span className="text-[11px] text-muted flex items-center gap-1 mt-0.5">
                       <MapPin size={11} className="shrink-0 text-muted/70" />
@@ -1113,12 +1143,12 @@ export default function App() {
             {/* Botões de Ação */}
             <div className="flex flex-col gap-2.5 pt-1">
               {(() => {
-                const rawPhone = paymentNotConfigured.telefone || arena?.telefone || '';
+                const rawPhone = paymentNotConfigured.telefone || arena?.whatsapp || '';
                 const cleanDigits = rawPhone.replace(/\D/g, '');
                 const fullPhone = cleanDigits.length === 10 || cleanDigits.length === 11 ? `55${cleanDigits}` : cleanDigits;
                 const activeSport = sessionSport || (selectedSport !== 'Todos' ? selectedSport : undefined);
                 const rawMsg = buildWhatsAppReservationMessage(
-                  arena?.nome || 'Arena',
+                  arenaName,
                   selectedSlots,
                   courts,
                   activeSport,
@@ -1160,6 +1190,20 @@ export default function App() {
           open={profileOpen}
           onClose={() => setProfileOpen(false)}
           onLogout={handleLogout}
+          onRecoverPassword={() => {
+            setRecoveryEmail(athlete.email);
+            setProfileOpen(false);
+            setLoginOpen(true);
+          }}
+          onSessionExpired={() => {
+            clearAthleteSession();
+            setAccountNotice('Sua sessão expirou. Entre novamente para continuar.');
+            setLoginOpen(true);
+          }}
+          onAccountDeleted={() => {
+            clearAthleteSession();
+            setAccountNotice('Sua conta foi excluída.');
+          }}
           onUpdate={(updated) => {
             setAthlete(prev => {
               if (!prev) return prev;
@@ -1180,7 +1224,10 @@ export default function App() {
         initialName={athlete?.name || ''}
         initialPhone={athlete?.phone || ''}
         publicKey={arena?.gateway_public_key}
-        onClose={() => setDrawerOpen(false)}
+        onClose={() => {
+          restoreCheckoutFocus.current = true;
+          setDrawerOpen(false);
+        }}
         onConfirm={handleConfirm}
       />
 

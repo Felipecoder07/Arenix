@@ -70,6 +70,9 @@ const gerarPixFaturaSaaS = async (faturaId) => {
     throw new Error(`Fatura #${faturaId} já está paga.`);
   }
   if (!['Pendente', 'Atrasada'].includes(fatura.status)) throw httpError(409, 'Fatura indisponível para pagamento.');
+  if (fatura.ajuste_valido_ate && fatura.ajuste_valido_ate <= require('../utils/dateUtils').getTodayString()) {
+    throw httpError(409, 'O período deste upgrade terminou. Consulte a assinatura para renovar.');
+  }
   if (fatura.gateway_ref && fatura.gateway_estornado_ref === fatura.gateway_ref) {
     throw httpError(409, 'Este Pix foi estornado. Solicite a regularização da fatura ao suporte.');
   }
@@ -94,6 +97,8 @@ const gerarPixFaturaSaaS = async (faturaId) => {
       const fallbackQr = fatura.copia_cola 
         ? await require('qrcode').toDataURL(fatura.copia_cola) 
         : null;
+      const current = await db.getAsync('SELECT status FROM FaturasSaaS WHERE id=?', [fatura.id]);
+      if (!['Pendente', 'Atrasada'].includes(current?.status)) throw httpError(409, 'Fatura indisponível para pagamento.');
       return {
         qr_code: fallbackQr,
         copia_cola: fatura.copia_cola,
@@ -122,14 +127,15 @@ const gerarPixFaturaSaaS = async (faturaId) => {
     const qrCodeUrl = await require('qrcode').toDataURL(copiaCola);
 
     await db.transaction(async () => {
-      await db.runAsync(`
+      const updated = await db.runAsync(`
         UPDATE FaturasSaaS
         SET gateway_ref     = ?,
             copia_cola      = ?,
             qr_expira_em    = ?,
             metodo_pagamento = 'Pix Online'
-        WHERE id = ?
+        WHERE id = ? AND status IN ('Pendente', 'Atrasada')
       `, [gatewayRef, copiaCola, expiraEmISO, fatura.id]);
+      if (!updated.changes) throw httpError(409, 'Fatura indisponível para pagamento.');
       await logArenaAuditEvent(fatura.tenant_id, null, 'SaaS Billing: Pix Gerado (Dev/EMV)',
         `Pix simulado gerado para a fatura #${fatura.id}.`);
     });

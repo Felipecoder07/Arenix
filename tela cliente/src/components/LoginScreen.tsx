@@ -14,6 +14,8 @@ interface Props {
   onAuthed: (user: { name: string; email: string; phone: string;  }) => void;
   onClose?: () => void;
   onGuestCheckout?: () => void;
+  recoveryEmail?: string;
+  onPasswordReset?: () => void;
 }
 
 declare global {
@@ -23,7 +25,7 @@ declare global {
  } } } }
 }
 
-export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestCheckout }: Readonly<Props>) {
+export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestCheckout, recoveryEmail, onPasswordReset }: Readonly<Props>) {
   const googleButtonRef = useRef<HTMLDivElement>(null);
   const googleCallbackData = useRef({ onAuthed, password: '' });
   useEffect(() => {
@@ -34,9 +36,9 @@ export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestChe
       document.body.style.overflow = '';
     };
   }, []);
-  const [mode, setMode] = useState<'signin' | 'signup' | 'forgot' | 'reset'>('signin');
+  const [mode, setMode] = useState<'signin' | 'signup' | 'forgot' | 'reset'>(recoveryEmail === undefined ? 'signin' : 'forgot');
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(recoveryEmail ?? '');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   googleCallbackData.current = { onAuthed, password };
@@ -90,6 +92,12 @@ export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestChe
     return () => { active = false; window.clearInterval(timer); window.clearTimeout(timeout); };
   }, [slug, mode]);
 
+  const openResetForm = () => {
+    setCode('');
+    setNewPassword('');
+    setMode('reset');
+  };
+
   const handleForgotSubmit = async () => {
     try {
       const res = await fetch(`${BACKEND_URL}/api/public/tenant/${slug}/esqueci-senha`, {
@@ -100,8 +108,7 @@ export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestChe
       const data = await res.json();
       if (res.ok) {
         setSuccessMsg(data.message || 'Código enviado com sucesso! Verifique seu e-mail.');
-        setCode('');
-        setMode('reset');
+        openResetForm();
       } else {
         setError(data.error || 'Erro ao solicitar código de recuperação.');
       }
@@ -121,6 +128,7 @@ export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestChe
       });
       const data = await res.json();
       if (res.ok) {
+        onPasswordReset?.();
         setSuccessMsg('Senha redefinida com sucesso! Você já pode entrar com sua nova senha.');
         setMode('signin');
         setPassword('');
@@ -366,7 +374,7 @@ export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestChe
             )}
 
             {error && (
-              <div className="flex items-start gap-2 rounded-xl bg-error-bg px-3 py-2 text-xs text-error-text">
+              <div role="alert" className="flex items-start gap-2 rounded-xl bg-error-bg px-3 py-2 text-xs text-error-text">
                 <AlertCircle size={14} className="shrink-0 mt-0.5" />
                 <span>{error}</span>
               </div>
@@ -437,6 +445,20 @@ export default function LoginScreen({ arena, slug, onAuthed, onClose, onGuestChe
               </p>
             )}
 
+            {mode === 'forgot' && (
+              <button
+                type="button"
+                disabled={loading !== null}
+                onClick={() => {
+                  setError(null);
+                  setSuccessMsg(null);
+                  openResetForm();
+                }}
+                className="mb-2 font-semibold text-available-text hover:underline disabled:opacity-60"
+              >
+                Já tenho um código
+              </button>
+            )}
             {(mode === 'forgot' || mode === 'reset') && (
               <p>
                 Lembrou da senha?{' '}

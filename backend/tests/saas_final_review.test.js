@@ -109,6 +109,34 @@ it('uma baixa manual durante a chamada ao provedor não é sobrescrita pelo Pix'
   expect(await invoice()).toMatchObject({ status: 'Paga', metodo_pagamento: 'Manual', copia_cola: null });
 });
 
+it('retém a referência sem expor o Pix quando a assinatura é cancelada durante a emissão', async () => {
+  const session = await fixture.login(app);
+  const dates = require('../src/utils/dateUtils');
+  const { adicionarDias } = require('../src/services/saasCalendarService');
+  const trialEnd = adicionarDias(dates.getTodayString(), 10);
+  await db.runAsync('UPDATE Arenas SET trial_expira_em=? WHERE id=1', [trialEnd]);
+  await db.runAsync('UPDATE FaturasSaaS SET data_vencimento=? WHERE id=?', [trialEnd, invoiceId]);
+  const path = '/api/tenant/assinatura/cancelamento';
+  const preview = await auth(request(app).get(path), session).expect(200);
+
+  provider.mockImplementationOnce(async () => {
+    await auth(request(app).post(path), session).send({
+      senha_atual: fixture.PASSWORD, revisao: preview.body.revisao,
+    }).expect(200);
+    return { ok: true, json: async () => payment({ status: 'pending',
+      date_of_expiration: new Date(Date.now() + 3600000).toISOString(),
+      point_of_interaction: { transaction_data: { qr_code: 'provider-qr' } } }) };
+  });
+
+  await expect(billing.gerarPixFaturaSaaS(invoiceId)).rejects.toMatchObject({ status: 409 });
+  expect(provider).toHaveBeenCalledTimes(1);
+  expect(await invoice()).toMatchObject({
+    status: 'Cancelada', cancelada_por_encerramento: 1, gateway_ref: '991', copia_cola: null, qr_expira_em: null,
+  });
+  const attempt = await require('../src/services/saasPixService').latestAttempt(invoiceId);
+  expect(attempt).toMatchObject({ gateway_ref: '991', response_json: null, state: 'pending' });
+});
+
 it('não troca a referência de um Pix ainda vinculado à fatura', async () => {
   respond(payment({ id: 992, status: 'pending', date_of_expiration: new Date(Date.now() + 3600000).toISOString(),
     point_of_interaction: { transaction_data: { qr_code: 'other-qr' } } }));

@@ -25,6 +25,19 @@ function dataCadastro(value) {
     year: 'numeric', month: '2-digit', day: '2-digit' }).format(instant);
 }
 
+function duracaoTrial(criadoEm, trialExpiraEm, hoje) {
+  if (typeof criadoEm !== 'string' || dates.diasEntreDatas(criadoEm.slice(0, 10), trialExpiraEm) === null) return null;
+  let inicio;
+  try {
+    inicio = dataCadastro(criadoEm);
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
+  const dias = dates.diasEntreDatas(inicio, trialExpiraEm);
+  return inicio <= hoje && dias > 0 ? dias : null;
+}
+
 // The first new due date may extend a previous period, never shorten it.
 function alinharVencimento(base, dia) {
   const [year, month] = base.split('-').map(Number);
@@ -62,9 +75,12 @@ async function lerPolitica() {
 
 async function configurarCadastro() {
   const politica = await lerPolitica();
-  const hoje = dates.getTodayString();
-  const trialExpiraEm = politica.trialAtivo && politica.diasTrial > 0 ? adicionarDias(hoje, politica.diasTrial) : null;
-  return { trialExpiraEm, diaVencimento: Number((trialExpiraEm || hoje).slice(8, 10)), arenaStatus: trialExpiraEm ? 1 : 0 };
+  const instanteCadastro = new Date();
+  const hoje = dates.getTodayString(undefined, instanteCadastro);
+  const diasTrial = politica.trialAtivo ? politica.diasTrial : 0;
+  const trialExpiraEm = diasTrial > 0 ? adicionarDias(hoje, diasTrial) : null;
+  const criadoEm = instanteCadastro.toISOString().slice(0, 19).replace('T', ' ');
+  return { diasTrial, trialExpiraEm, criadoEm, diaVencimento: Number((trialExpiraEm || hoje).slice(8, 10)), arenaStatus: trialExpiraEm ? 1 : 0 };
 }
 
-module.exports = { validarDia, adicionarDias, dataCadastro, alinharVencimento, fimPeriodo, congelarPeriodos, lerPolitica, configurarCadastro };
+module.exports = { validarDia, adicionarDias, dataCadastro, duracaoTrial, alinharVencimento, fimPeriodo, congelarPeriodos, lerPolitica, configurarCadastro };

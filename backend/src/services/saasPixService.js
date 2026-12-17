@@ -37,6 +37,7 @@ async function savePayment(attempt, payment) {
     if (invoice.status === 'Paga' && invoice.metodo_pagamento === 'Manual') {
       throw paymentError('PIX_MANUAL_SETTLEMENT_REVIEW');
     }
+    if (invoice.cancelada_por_encerramento) response = null;
     if (response && (!['Pendente','Atrasada'].includes(invoice.status) || invoice.gateway_estornado_ref === ref)) {
       throw httpError(409, 'Fatura alterada durante a emissão. Consulte o pagamento.');
     }
@@ -219,6 +220,8 @@ async function issue(invoice, token) {
   await require('../config/securitySchema').ensureSecuritySchema(db);
   const legacyReceiver = token ? await masterReceiver(token) : null;
   const selected = await db.transaction(async () => {
+    const current = await db.getAsync('SELECT status FROM FaturasSaaS WHERE id=?', [invoice.id]);
+    if (!['Pendente', 'Atrasada'].includes(current?.status)) throw httpError(409, 'Fatura indisponível para pagamento.');
     const existing = await db.getAsync("SELECT * FROM SaasPixAttempts WHERE invoice_id=? AND state IN ('creating','pending','unknown','paid')", [invoice.id]);
     if (existing) return { existing };
     if (orders.isOrderId(invoice.gateway_ref)) throw paymentError('PIX_RECONCILIATION_PENDING');
@@ -252,7 +255,8 @@ async function issue(invoice, token) {
       throw normalizePaymentError(paymentError('PIX_RECONCILIATION_PENDING'), selected.existing.id);
     }
     const attempt = await consult(invoice.id);
-    if (attempt?.state === 'pending' && attempt.response_json) {
+    const current = await db.getAsync('SELECT status FROM FaturasSaaS WHERE id=?', [invoice.id]);
+    if (['Pendente', 'Atrasada'].includes(current?.status) && attempt?.state === 'pending' && attempt.response_json) {
       let response;
       try { response = JSON.parse(attempt.response_json); } catch { /* Keep invalid cache blocked. */ }
       if (response?.copia_cola && Date.parse(response.expira_em) > Date.now()) return { ...response, reutilizado: true };

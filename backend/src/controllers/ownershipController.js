@@ -9,6 +9,8 @@ exports.transfer = async (req, res) => {
     if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === req.user.id) throw httpError(400, 'Selecione outro integrante da equipe.');
     await db.transaction(async () => {
       await reauthenticate(req);
+      const registered = await db.getAsync('SELECT 1 FROM ResponsaveisCadastroArena WHERE arena_id=? AND usuario_id=?', [req.user.tenant_id, req.user.id]);
+      if (registered) throw httpError(409, 'Use Minha conta para solicitar a transferência de titularidade com aceite.');
       const target = await db.getAsync("SELECT id FROM Usuarios WHERE id=? AND tenant_id=? AND ativo=1 AND perfil IN ('Gerente','Recepcionista')", [targetId, req.user.tenant_id]);
       if (!target) throw httpError(403, 'O novo administrador deve ser um integrante ativo da mesma arena.');
       await db.runAsync("UPDATE Usuarios SET perfil='Gerente' WHERE id=?", [req.user.id]);

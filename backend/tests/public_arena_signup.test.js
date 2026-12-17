@@ -6,10 +6,12 @@ const fixture = require('./helpers/securityFixture.cjs');
 const { db, auth, actors, PASSWORD } = fixture;
 const terms = 'https://legal.example.test/termos';
 const privacy = 'https://legal.example.test/privacidade';
+let basic;
 
 beforeAll(async () => {
   await fixture.initialize();
   await fixture.seed();
+  basic = await db.getAsync("SELECT id, valor_mensal, valor_anual FROM PlanosSaaS WHERE nome='Basic'");
   await db.runAsync("INSERT OR REPLACE INTO ConfiguracoesSaaS (chave, valor) VALUES ('trial_ativo', '0')");
 });
 afterEach(() => {
@@ -30,9 +32,10 @@ function signupStatus() {
   return request(app).get('/api/auth/cadastro-comercial').expect(200).expect('Cache-Control', 'no-store');
 }
 
-function register(email, role = 'Administrador') {
+function register(email, role = 'Administrador', trialDias = 0) {
   return request(app).post('/api/auth/register').send({
-    nome: 'Pessoa de teste', email, senha: PASSWORD, perfil: role, arena_nome: 'Arena de teste', plano_id: 1,
+    nome: 'Pessoa de teste', email, senha: PASSWORD, perfil: role, arena_nome: 'Arena de teste',
+    plano_id: basic.id, trial_dias_confirmados: trialDias, ciclo: 'mensal', valor_confirmado_centavos: basic.valor_mensal,
   });
 }
 
@@ -101,6 +104,7 @@ it.each(['production', 'test'])('grava arena, administrador e fatura inicial qua
     habilitado: true,
     termos_url: mode === 'production' ? terms : null,
     privacidade_url: mode === 'production' ? privacy : null,
+    trial_dias: 0,
   });
   const email = `aberto-${mode}@example.test`;
   await register(email).expect(201);
@@ -108,4 +112,43 @@ it.each(['production', 'test'])('grava arena, administrador e fatura inicial qua
   expect(authUser).toMatchObject({ perfil: 'Administrador', tenant_id: expect.any(Number), activation_pending: 0 });
   expect(await db.getAsync('SELECT email, status FROM Arenas WHERE id = ?', [authUser.tenant_id])).toEqual({ email, status: 0 });
   expect(await db.getAsync('SELECT status FROM FaturasSaaS WHERE tenant_id = ?', [authUser.tenant_id])).toEqual({ status: 'Pendente' });
+});
+
+it('exige confirmação da oferta atual antes de criar arena, usuário ou fatura', async () => {
+  setEnvironment({ mode: 'test' });
+  const before = await registrationCounts();
+  const res = await register('oferta-alterada@example.test', 'Administrador', 21).expect(409);
+  expect(res.body).toMatchObject({ code: 'SIGNUP_TRIAL_CHANGED', trial_dias: 0 });
+  for (const confirmado of [null, '0']) {
+    await register('oferta-alterada@example.test', 'Administrador', confirmado).expect(400);
+    expect(await registrationCounts()).toEqual(before);
+  }
+  await register('oferta-alterada@example.test').expect(201);
+  expect(await registrationCounts()).toMatchObject({
+    arenas: before.arenas + 1, usuarios: before.usuarios + 1, faturas: before.faturas + 1,
+  });
+});
+
+it('rejeita oferta ausente ou inválida e retorna o preço anual vigente sem gravar', async () => {
+  setEnvironment({ mode: 'test' });
+  const before = await registrationCounts();
+  const dados = {
+    nome: 'Responsável Comercial', email: 'oferta-anual@example.test', senha: PASSWORD,
+    perfil: 'Administrador', plano_id: basic.id, ciclo: 'anual',
+    valor_confirmado_centavos: basic.valor_anual * 12, trial_dias_confirmados: 0,
+  };
+  const submit = changes => request(app).post('/api/auth/register').send({ ...dados, ...changes });
+  for (const changes of [{ ciclo: 'semanal' }, { plano_id: '1abc' }, { valor_confirmado_centavos: undefined }]) {
+    await submit(changes).expect(400);
+  }
+  const enterprise = await db.getAsync("SELECT id FROM PlanosSaaS WHERE nome='Enterprise'");
+  for (const plano_id of [enterprise.id, 999999]) {
+    const response = await submit({ plano_id }).expect(409);
+    expect(response.body.code).toBe('SIGNUP_OFFER_UNAVAILABLE');
+  }
+  const stale = await submit({ valor_confirmado_centavos: basic.valor_anual }).expect(409);
+  expect(stale.body).toMatchObject({
+    code: 'SIGNUP_PRICE_CHANGED', plano: { id: basic.id, valor_anual: basic.valor_anual / 100 }, trial_dias: 0,
+  });
+  expect(await registrationCounts()).toEqual(before);
 });

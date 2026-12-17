@@ -4,6 +4,7 @@ import { useArenaPortal } from '../../hooks/useArenaPortal';
 import { useRefundQuote } from '../../hooks/useRefundQuote';
 import { usePixRecovery } from '../../hooks/usePixRecovery';
 import { RefundNotice } from '../../components/RefundNotice';
+import { CardReconciliation } from '../../components/CardReconciliation';
 import { useEventCallback } from '../../hooks/useEventCallback';
 import { useCallback, useState, useEffect } from 'react';
 import { errorMessage } from '../../utils/errorMessage';
@@ -49,9 +50,11 @@ interface ReservaPagamento {
   hora_fim: string;
   valor_total: number;
   total_pago: number;
+  desconto_centavos?: number;
   saldo_devedor: number;
   metodos: string;
   status_pagamento: string;
+  cartao_em_processamento?: number;
 }
 
 interface KPIResumo {
@@ -590,7 +593,7 @@ ${hand} ${clientPortalUrl}`;
       showToast('Nenhum dado para exportar.', 'error');
       return;
     }
-    const headers = ['ID', 'Cliente', 'Quadra', 'Data', 'Horário', 'Valor Total', 'Pago', 'Saldo', 'Método', 'Status'];
+    const headers = ['ID', 'Cliente', 'Quadra', 'Data', 'Horário', 'Valor Total', 'Pago', 'Saldo', 'Método', 'Status', 'Desconto'];
     const rows = [headers];
     
     reservas.forEach(r => {
@@ -604,7 +607,8 @@ ${hand} ${clientPortalUrl}`;
         r.total_pago.toFixed(2).replace('.', ','),
         r.saldo_devedor.toFixed(2).replace('.', ','),
         r.metodos || '',
-        r.status_pagamento
+        r.status_pagamento,
+        ((r.desconto_centavos ?? 0) / 100).toFixed(2).replace('.', ',')
       ]);
     });
 
@@ -1412,6 +1416,7 @@ ${hand} ${clientPortalUrl}`;
                         className="text-[12px]/[normal] box-border w-[90px] shrink-0 text-[#071915] font-[Inter,system-ui,sans-serif] font-semibold text-left"
                       >
                         {formatCurrency(r.valor_total)}
+                        {!!r.desconto_centavos && <div className="text-[11px] text-[#6F766F]">Desconto {formatCurrency(r.desconto_centavos / 100)}</div>}
                       </div>
                       <div
                         data-pencil-name={`Cel Melhorada PAGO #${r.id}`}
@@ -1442,7 +1447,7 @@ ${hand} ${clientPortalUrl}`;
                         </div>
                       </div>
                       <div className="box-border w-[76px] shrink-0 flex items-center justify-start">
-                        {r.status_pagamento === 'Pago' || r.status_pagamento.includes('Estorno') ? (
+                        {!r.cartao_em_processamento && (r.status_pagamento === 'Pago' || r.status_pagamento.includes('Estorno')) ? (
                           <button
                             type="button"
                             onClick={() => abrirEstorno(r)}
@@ -1467,7 +1472,7 @@ ${hand} ${clientPortalUrl}`;
                               data-pencil-name={`Texto Registrar Melhorado #${r.id}`}
                               className="text-[12px]/[normal] box-border text-[#C9FF3B] font-[Inter,system-ui,sans-serif] font-bold text-left whitespace-nowrap"
                             >
-                              Registrar
+                              {r.cartao_em_processamento ? 'Conciliar' : 'Registrar'}
                             </div>
                           </button>
                         )}
@@ -1559,11 +1564,18 @@ ${hand} ${clientPortalUrl}`;
         {reservaAtual && (
           <div className="modal">
             <div className="modal-header">
-              <h2 className="modal-title">Registrar Pagamento</h2>
+              <h2 className="modal-title">{reservaAtual.cartao_em_processamento ? 'Cartão em processamento' : 'Registrar Pagamento'}</h2>
               <button className="modal-close" onClick={fecharModalPagamento}>✕</button>
             </div>
             <div className="modal-body">
-              {showPixCobranca ? (
+              {reservaAtual.cartao_em_processamento ? (
+                <CardReconciliation key={reservaAtual.id} reservationId={reservaAtual.id} onResolved={() => {
+                  fecharModalPagamento();
+                  carregarReservas();
+                  carregarKPIs();
+                  showToast('Conciliação concluída. Confira o status no Caixa.', 'success');
+                }} />
+              ) : showPixCobranca ? (
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', padding: '10px 0' }}>
                   {loadingGateway ? (
                     <div style={{ fontSize: '13px', color: 'var(--muted)', margin: '40px 0' }}>

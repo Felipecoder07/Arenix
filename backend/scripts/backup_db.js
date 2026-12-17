@@ -4,6 +4,7 @@ const path = require('node:path');
 const sqlite = require('sqlite3');
 const { dataDir } = require('../src/config/runtimePaths');
 const logger = require('../src/utils/safeLogger').forModule('backup_db');
+const privacy = require('../src/services/privacyJournal');
 
 function openReadOnly(filename) {
   return new Promise((resolve, reject) => {
@@ -41,6 +42,24 @@ async function verifyBackup(filename) {
   });
 }
 
+async function markRestoreRequired(filename) {
+  const db = await new Promise((resolve, reject) => {
+    const handle = new sqlite.Database(filename, sqlite.OPEN_READWRITE, error => error ? reject(error) : resolve(handle));
+  });
+  try {
+    const read = sql => new Promise((resolve, reject) => db.get(sql, (error, row) => error ? reject(error) : resolve(row)));
+    const checkpoint = await read('SELECT * FROM PrivacyRestoreState WHERE id=1');
+    const staged = await read('SELECT COUNT(*) AS total FROM PrivacyPending');
+    if (checkpoint?.restore_required || staged.total) throw new Error('A base ainda tem restauração ou exclusão pendente.');
+    await privacy.withJournal(async current => {
+      privacy.checkCheckpoint(checkpoint, current);
+      await new Promise((resolve, reject) => db.run('UPDATE PrivacyRestoreState SET restore_required=1 WHERE id=1', error => error ? reject(error) : resolve()));
+    });
+  } finally {
+    await new Promise((resolve, reject) => db.close(error => error ? reject(error) : resolve()));
+  }
+}
+
 async function backupDb() {
   const source = path.join(dataDir(), 'courtmanager.sqlite');
   const backupDir = process.env.BACKUP_DIR ? path.resolve(process.env.BACKUP_DIR) : path.resolve(__dirname, '../../data/backups');
@@ -60,6 +79,7 @@ async function backupDb() {
     });
 
     await verifyBackup(temporaryFile);
+    await markRestoreRequired(temporaryFile);
     await fs.chmod(temporaryFile, 0o600);
     const suffix = path.basename(staging).slice('.backup-'.length);
     const backupFile = path.join(backupDir, `backup_${timestamp}_${suffix}.sqlite`);

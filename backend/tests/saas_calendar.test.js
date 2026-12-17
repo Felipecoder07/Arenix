@@ -25,6 +25,88 @@ async function invoice(date, ciclo = 'mensal', status = 'Paga') {
 }
 const invoices = () => db.allAsync('SELECT * FROM FaturasSaaS WHERE tenant_id=1 ORDER BY data_vencimento');
 
+const cancelPath = '/api/tenant/assinatura/cancelamento';
+
+it.each([
+  ['trial', '2030-01-10', '2030-01-17'],
+  ['mensal', '2030-01-20', '2030-02-17'],
+  ['anual', '2030-01-20', '2031-01-17'],
+])('cancelamento de %s preserva a vigência e bloqueia nova cobrança após a data', async (cycle, today, end) => {
+  const clock = vi.spyOn(dates, 'getTodayString').mockReturnValue(today);
+  if (cycle !== 'trial') await invoice('2030-01-17', cycle);
+  const admin = await fixture.login(app, actors.admin);
+  const manager = await fixture.login(app, actors.manager);
+  const { body: preview } = await auth(request(app).get(cancelPath), admin).expect(200);
+  expect(preview).toMatchObject({ encerra_em: end, encerrada: false });
+  await auth(request(app).post(cancelPath), manager).send({ senha_atual: fixture.PASSWORD, revisao: preview.revisao }).expect(403);
+  await auth(request(app).post(cancelPath), admin).send({ senha_atual: 'incorreta', revisao: preview.revisao }).expect(403);
+  await auth(request(app).post(cancelPath), admin).send({ senha_atual: fixture.PASSWORD, revisao: 'antiga' }).expect(409);
+  const totalAudit = () => db.getAsync("SELECT COUNT(*) AS total FROM LogsAuditoria WHERE tenant_id=1 AND evento='SaaS: Assinatura Cancelada'");
+  const auditBefore = await totalAudit();
+  const confirm = () => auth(request(app).post(cancelPath), admin).send({ senha_atual: fixture.PASSWORD, revisao: preview.revisao });
+  const repeated = await Promise.all([confirm(), confirm()]);
+  expect(repeated.map(result => result.status)).toEqual([200, 200]);
+  expect(repeated[0].body.cancelada_em).toBe(repeated[1].body.cancelada_em);
+  expect(await totalAudit()).toEqual({ total: auditBefore.total + 1 });
+  await auth(request(app).post('/api/tenant/assinatura/adiantar-fatura'), admin).send({}).expect(409);
+  await auth(request(app).post('/api/tenant/assinatura/solicitar-upgrade'), admin).send({ plano_id: 2 }).expect(409);
+  await request(app).get('/api/public/tenant/arena-a').expect(200);
+  clock.mockReturnValue(end);
+  await auth(request(app).get('/api/quadras'), admin).expect(403);
+  await request(app).get('/api/public/tenant/arena-a').expect(403);
+  await auth(request(app).get('/api/tenant/assinatura/faturas'), admin).expect(200);
+  await Promise.all([gerarFaturasVencidas(end), gerarFaturasVencidas(end)]);
+  expect((await invoices()).map(f => f.status)).toEqual(cycle === 'trial' ? [] : ['Paga']);
+  expect(await db.getAsync('SELECT status, motivo_bloqueio FROM Arenas WHERE id=1'))
+    .toEqual({ status: 0, motivo_bloqueio: 'assinatura_encerrada' });
+});
+
+it('cancela fatura futura com Pix e agendamento, preserva dívida e concilia Pix tardio sem reativar', async () => {
+  const clock = vi.spyOn(dates, 'getTodayString').mockReturnValue('2030-01-20');
+  await invoice('2030-01-17');
+  const debt = await invoice('2029-12-17', 'mensal', 'Atrasada');
+  const future = await invoice('2030-02-17', 'mensal', 'Pendente');
+  await db.runAsync("UPDATE FaturasSaaS SET gateway_ref='SIM_SAAS_CANCELADA',copia_cola='fixture' WHERE id=?", [future.lastID]);
+  await db.runAsync("UPDATE Arenas SET plano_agendado_id=2,plano_agendado_inicio='2030-02-17',plano_agendado_fatura_id=? WHERE id=1", [future.lastID]);
+  const admin = await fixture.login(app, actors.admin);
+  const { body: preview } = await auth(request(app).get(cancelPath), admin).expect(200);
+  expect(preview).toMatchObject({
+    troca_agendada: true,
+    faturas_a_cancelar: [{ id: future.lastID }],
+    faturas_em_aberto: [{ id: debt.lastID }],
+  });
+  await auth(request(app).post(cancelPath), admin).send({ senha_atual: fixture.PASSWORD, revisao: preview.revisao }).expect(200);
+  expect(await db.getAsync('SELECT status,copia_cola,gateway_ref FROM FaturasSaaS WHERE id=?', [future.lastID]))
+    .toEqual({ status: 'Cancelada', copia_cola: null, gateway_ref: 'SIM_SAAS_CANCELADA' });
+  expect(await db.getAsync('SELECT plano_agendado_id FROM Arenas WHERE id=1')).toEqual({ plano_agendado_id: null });
+  await auth(request(app).post(`/api/tenant/assinatura/faturas/${future.lastID}/gerar-pix`), admin).expect(409);
+  clock.mockReturnValue('2030-02-17');
+  await gerarFaturasVencidas();
+  const { liquidarFaturaSaaS } = require('../src/services/saasBillingService');
+  await liquidarFaturaSaaS('SIM_SAAS_CANCELADA');
+  await liquidarFaturaSaaS('SIM_SAAS_CANCELADA');
+  await require('../src/services/saasSettlementService').registrarPagamentoManual(debt.lastID, actors.master);
+  expect(await db.getAsync('SELECT status FROM Arenas WHERE id=1')).toEqual({ status: 0 });
+  expect(await db.getAsync("SELECT COUNT(*) AS total FROM LogsAuditoria WHERE evento='SaaS: Pagamento após cancelamento de fatura'"))
+    .toEqual({ total: 1 });
+  expect(await db.getAsync('SELECT status FROM FaturasSaaS WHERE id=?', [future.lastID])).toEqual({ status: 'Paga' });
+});
+
+it('cancelamento sem vigência paga encerra no dia e revalida o resumo se surgir uma cobrança', async () => {
+  vi.spyOn(dates, 'getTodayString').mockReturnValue('2030-01-20');
+  const admin = await fixture.login(app, actors.admin);
+  const read = () => auth(request(app).get(cancelPath), admin).expect(200);
+  const confirm = revisao => auth(request(app).post(cancelPath), admin).send({ senha_atual: fixture.PASSWORD, revisao });
+  const before = await read();
+  expect(before.body).toMatchObject({ encerra_em: '2030-01-20', efeito_imediato: true });
+  const issued = await invoice('2030-01-20', 'mensal', 'Pendente');
+  await confirm(before.body.revisao).expect(409);
+  const current = await read();
+  await confirm(current.body.revisao).expect(200);
+  expect(await db.getAsync('SELECT status FROM FaturasSaaS WHERE id=?', [issued.lastID])).toEqual({ status: 'Cancelada' });
+  expect(await db.getAsync('SELECT status FROM Arenas WHERE id=1')).toEqual({ status: 0 });
+});
+
 it('recupera vários meses perdidos e repetir/concorrrer não duplica faturas', async () => {
   await Promise.all([gerarFaturasVencidas('2030-04-20'), gerarFaturasVencidas('2030-04-20')]);
   expect((await invoices()).map(f => f.data_vencimento)).toEqual(['2030-01-17','2030-02-17','2030-03-17','2030-04-17']);
@@ -124,6 +206,54 @@ it('trial usa dias de calendário no fuso SaaS perto da meia-noite UTC', async (
   vi.setSystemTime(new Date('2030-01-04T01:30:00Z'));
   expect(dates.getTodayString()).toBe('2030-01-03');
   expect(await calendar.configurarCadastro()).toMatchObject({trialExpiraEm:'2030-01-17',diaVencimento:17});
+});
+
+it.each([
+  ['2030-01-04T01:30:00Z', '2030-01-04 01:30:00', '2030-01-17', true, 14, 14],
+  ['2030-01-04T03:00:00Z', '2030-01-04 01:30:00', '2030-01-17', true, 13, 14],
+  ['2030-01-17T02:59:59Z', '2030-01-03', '2030-01-17', true, 1, 14],
+  ['2030-01-17T03:00:00Z', '2030-01-03', '2030-01-17', false, 0, 14],
+  ['2030-01-18T15:00:00Z', '2030-01-03', '2030-01-17', false, 0, 14],
+  ['2030-01-10T15:00:00Z', '2030-01-03', null, false, 0, null],
+  ['2030-01-10T15:00:00Z', null, '2030-01-17', true, 7, null],
+  ['2030-01-10T15:00:00Z', '2030-01-03 99:99:99', '2030-01-17', true, 7, null],
+  ['2030-01-10T15:00:00Z', '2030-01-18', '2030-01-17', true, 7, null],
+  ['2030-01-10T15:00:00Z', '2030-01-03', '2030-02-30', false, 0, null],
+])('progresso usa o calendário da assinatura em %s, com cadastro %s e fim %s',
+  async (instant, created, expiry, active, remaining, total) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(instant));
+    await db.runAsync('UPDATE Arenas SET criado_em=?, trial_expira_em=? WHERE id=1', [created, expiry]);
+    const admin = await fixture.login(app, actors.admin);
+    const { body } = await auth(request(app).get('/api/tenant/assinatura/plano'), admin).expect(200);
+    expect(body).toMatchObject({
+      trial_expira_em: expiry === '2030-02-30' ? null : expiry,
+      em_trial: active,
+      dias_restantes_trial: remaining,
+      dias_totais_trial: total,
+    });
+  });
+
+it('mudança no Master vale para o novo cadastro e preserva o trial já contratado', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2030-01-04T01:30:00Z'));
+  const master = await fixture.login(app, actors.master);
+  await auth(request(app).put('/api/saas/configuracoes'), master).send({ dias_trial: 21 }).expect(200);
+  const admin = await fixture.login(app, actors.admin);
+  const atual = await auth(request(app).get('/api/tenant/assinatura/plano'), admin).expect(200);
+  expect(atual.body).toMatchObject({ dias_totais_trial: 14, dias_restantes_trial: 14, trial_expira_em: '2030-01-17' });
+
+  const { id, valor_mensal } = await db.getAsync("SELECT id, valor_mensal FROM PlanosSaaS WHERE nome='Basic'");
+  const email = 'trial-21-dias@example.test';
+  const novo = request.agent(app);
+  await novo.post('/api/auth/register').send({
+    nome: 'Responsável Trial', arena_nome: 'Arena Trial 21', email, senha: fixture.PASSWORD,
+    perfil: 'Administrador', plano_id: id, ciclo: 'mensal', valor_confirmado_centavos: valor_mensal,
+    trial_dias_confirmados: 21,
+  }).expect(201);
+  await novo.post('/api/auth/login').send({ email, senha: fixture.PASSWORD }).expect(200);
+  const { body } = await novo.get('/api/tenant/assinatura/plano').expect(200);
+  expect(body).toMatchObject({ dias_totais_trial: 21, dias_restantes_trial: 21, trial_expira_em: '2030-01-24' });
 });
 
 it('cadastro sem trial usa a data local do timestamp UTC', async () => {

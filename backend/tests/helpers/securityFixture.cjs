@@ -51,8 +51,15 @@ let passwordHash;
 async function seed() {
   passwordHash ||= await bcrypt.hash(PASSWORD, 4);
   await db.runAsync('PRAGMA foreign_keys=OFF');
+  for (const table of ['ArenaClosureNotices', 'ArenaClosureReservations', 'ArenaClosures', 'ArenaOwnershipTransfers', 'ResponsaveisCadastroArena', 'PrivacyPending', 'PrivacyDeniedGoogleIdentities', 'PrivacyDeniedUploads', 'PrivacyPersonalUploads']) {
+    await db.runAsync('DELETE FROM ' + table);
+  }
   await db.runAsync('DELETE FROM SaasPixAttempts');
   await db.runAsync('DELETE FROM SaasPixLegacyInvoices');
+  await db.runAsync('DELETE FROM BookingConfirmationEmails');
+  await db.runAsync('DELETE FROM ManualPaymentReceiptEmails');
+  await db.runAsync('DELETE FROM CardPaymentNotifications');
+  await db.runAsync('DELETE FROM ArenaActivity');
   for (const table of ['BookingContacts', 'BookingCancellations', 'SessionMfa', 'MfaRecovery', 'MfaEnrollment', 'PaymentAllocations', 'GatewayCredits', 'RefundIntents', 'SecurityOutbox', 'PaymentIntents', 'AuthSessions', 'RecoveryChallenges', 'ExternalIdentities', 'ClientMemberships', 'GuestAccess', 'OAuthStates', 'OAuthCodesUsados', 'TransacoesGateway', 'Pagamentos', 'Reservas', 'Bloqueios', 'Quadras', 'Clientes', 'SessoesAtivas', 'Usuarios', 'Arenas']) {
     await db.runAsync('DELETE FROM ' + table);
   }
@@ -86,10 +93,10 @@ async function login(app, id = actors.admin) {
   return { cookie: pairs.join('; '), csrf: pairs.find(v => v.startsWith('cm_csrf=')).split('=')[1], response };
 }
 const auth = (req, session) => session ? req.set('Cookie', session.cookie).set('x-csrf-token', session.csrf) : req;
-function signedWebhook(app, id, { secret = WEBHOOK_SECRET, timestamp = Date.now() } = {}) {
+function signedWebhook(app, id, { secret = WEBHOOK_SECRET, timestamp = Date.now(), cardIntent } = {}) {
   const requestId = crypto.randomUUID();
   const digest = crypto.createHmac('sha256', secret).update(`id:${id};request-id:${requestId};ts:${timestamp};`).digest('hex');
-  return request(app).post('/api/pagamentos/gateway/webhook').query({ 'data.id': String(id) }).set('x-request-id', requestId).set('x-signature', `ts=${timestamp},v1=${digest}`).send({ action: 'payment.updated', data: { id: String(id) } });
+  return request(app).post('/api/pagamentos/gateway/webhook').query({ 'data.id': String(id), ...(cardIntent ? { card_intent: cardIntent } : {}) }).set('x-request-id', requestId).set('x-signature', `ts=${timestamp},v1=${digest}`).send({ action: 'payment.updated', data: { id: String(id) } });
 }
 const close = () => new Promise((resolve, reject) => db.close(error => error ? reject(error) : resolve()));
 module.exports = { db, initialize, seed, login, auth, actors, PASSWORD, MFA_SECRET, WEBHOOK_SECRET, totp, signedWebhook, close };

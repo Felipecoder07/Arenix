@@ -29,6 +29,7 @@ async function executarLimpezaFantasmas() {
         WHERE
           a.status = 0
           AND a.motivo_bloqueio = 'cadastro'
+          AND NOT EXISTS (SELECT 1 FROM ArenaClosures c WHERE c.tenant_id=a.id)
           AND a.trial_expira_em IS NULL
           AND NOT EXISTS (SELECT 1 FROM Usuarios u WHERE u.tenant_id = a.id AND COALESCE(u.activation_pending, 0) = 0)
           AND NOT EXISTS (SELECT 1 FROM Quadras q WHERE q.tenant_id = a.id)

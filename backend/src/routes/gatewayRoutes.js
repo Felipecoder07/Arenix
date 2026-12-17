@@ -13,7 +13,7 @@ const {
   validateAndConsumeOAuthState,
   validateAndConsumeOAuthCode
 } = require('../utils/oauthState');
-const { criarCobrancaPix, criarCobrancaCartao, criarCobrancaMaquineta, processarLiquidacao, consultarContaGateway, resolverContextoWebhookMercadoPago, liquidarWebhookMercadoPago } = require('../services/gatewayService');
+const { criarCobrancaPix, criarCobrancaCartao, criarCobrancaMaquineta, processarLiquidacao, consultarContaGateway, resolverContextoWebhookMercadoPago, liquidarWebhookMercadoPago, reconcileCardById, enqueueCardNotification } = require('../services/gatewayService');
 const ordersSandbox = require('../services/mercadoPagoOrdersSandbox');
 
 // Criar cobrança para uma reserva (Pix, Cartão ou Maquineta)
@@ -281,6 +281,51 @@ router.post('/webhook/orders', require('../middlewares/rateLimiter').webhookLimi
   }
 });
 
+router.route('/cartao/conciliacao/:reserva_id')
+  .all(verifyToken, requireGatewayManager, async (req, res, next) => {
+    try {
+      const reservation = await db.getAsync('SELECT id,grupo_id FROM Reservas WHERE id=? AND tenant_id=?',
+        [req.params.reserva_id, req.user.tenant_id]);
+      if (!reservation) return res.sendStatus(404);
+      res.locals.scope = reservation.grupo_id || 'reservation:' + reservation.id;
+      return next();
+    } catch { return res.sendStatus(503); }
+  })
+  .get(async (req, res) => {
+    try {
+      const intent = await db.getAsync(`SELECT i.id,i.state,i.amount_cents,i.gateway_ref,i.card_live_mode,i.last_reconciled,
+        (SELECT o.payload FROM SecurityOutbox o WHERE o.id IN ('reconcile:payment:' || i.id,'reconcile:card-webhook:' || i.id)
+          ORDER BY o.created DESC LIMIT 1) AS review
+        FROM PaymentIntents i
+        WHERE i.tenant_id=? AND i.scope=? AND i.method='Cartao' AND i.state IN ('creating','pending','unknown')`,
+      [req.user.tenant_id, res.locals.scope]);
+      if (!intent) return res.json({ intent: null });
+      const { review, card_live_mode: mode, ...details } = intent;
+      const diagnostic = review ? JSON.parse(review) : null;
+      return res.set('Cache-Control', 'no-store').json({ intent: { ...details, reason: mode === null ? 'account_unverified' : diagnostic?.reason || null } });
+    } catch { return res.sendStatus(503); }
+  })
+  .post(require('../middlewares/rateLimiter').recoveryLimiter, async (req, res) => {
+    const { intent_id: intentId, payment_id: paymentId } = req.body;
+    if (typeof intentId !== 'string' || typeof paymentId !== 'string' || !/^[\w-]{43}$/.test(intentId) || !/^\d{1,24}$/.test(paymentId)) {
+      return res.status(400).json({ error: 'Informe o identificador de pagamento exibido no Mercado Pago.' });
+    }
+    const tenantId = req.user.tenant_id;
+    try {
+      const intent = await db.getAsync(`SELECT id FROM PaymentIntents WHERE id=? AND tenant_id=? AND scope=? AND method='Cartao'`,
+        [intentId, tenantId, res.locals.scope]);
+      if (!intent) return res.sendStatus(404);
+      const audit = (event, details) => db.runAsync(`INSERT INTO LogsAuditoria(tenant_id,usuario_id,evento,detalhes,ip) VALUES(?,?,?,?,?)`,
+        [tenantId, req.user.id, event, JSON.stringify({ intent_id: intentId, payment_id: paymentId, ...details }), req.ip]);
+      await audit('Conciliação de cartão solicitada');
+      const outcome = await reconcileCardById(intentId, paymentId, tenantId);
+      await audit('Conciliação de cartão consultada', outcome);
+      return res.status(outcome.state === 'blocked' ? 409 : 200).json(outcome);
+    } catch {
+      return res.status(503).json({ error: 'Consulta indisponível. A cobrança permanece em acompanhamento.' });
+    }
+  });
+
 router.post('/webhook', require('../middlewares/rateLimiter').webhookLimiter, async (req, res) => {
   try {
     if(!await require('../utils/mpWebhook').validateWebhook(req)) return res.status(403).json({error:'Assinatura invalida.'});
@@ -288,10 +333,15 @@ router.post('/webhook', require('../middlewares/rateLimiter').webhookLimiter, as
     const isPaymentEvent = action === 'payment.created' || action === 'payment.updated' || req.query.topic === 'payment' || req.query.type === 'payment';
 
     if (isPaymentEvent) {
-      const paymentId = String(data ? data.id : (req.query.id || req.body.id || ''));
+      const paymentId = String(req.query['data.id'] || data?.id || req.query.id || req.body.id || '');
       if (paymentId && !ordersSandbox.isOrderId(paymentId)) {
         const context = await resolverContextoWebhookMercadoPago(paymentId);
-        await liquidarWebhookMercadoPago(paymentId, context);
+        if (context) {
+          const result = await liquidarWebhookMercadoPago(paymentId, context);
+          if (result.reason === 'payment_not_found') return res.status(503).send('Retry');
+        } else {
+          await enqueueCardNotification(req.query.card_intent, paymentId);
+        }
       }
     }
 
@@ -364,6 +414,7 @@ router.get('/oauth/callback', async (req, res) => {
     }
 
     const tenantId = stateValidation.tenant_id;
+    await require('../services/arenaClosureService').assertOpen(tenantId);
     const codeValidation = await validateAndConsumeOAuthCode(code, tenantId);
     if (!codeValidation.valid) {
       return res.status(400).redirect(`${frontendUrl}/admin/configuracoes?tab=pagamentos&oauth=error&message=${encodeURIComponent(codeValidation.error)}`);
@@ -393,11 +444,12 @@ router.get('/oauth/callback', async (req, res) => {
         if (tenantId && accessToken) {
           const connectedId = await consultarContaGateway(accessToken);
           if (String(mpData.user_id) !== connectedId) throw new Error('OAuth account mismatch');
-          await db.runAsync(`
+          const connected = await db.runAsync(`
             UPDATE Arenas
             SET gateway_access_token = ?, gateway_public_key = ?, gateway_user_id = ?
-            WHERE id = ?
+            WHERE id = ? AND NOT EXISTS (SELECT 1 FROM ArenaClosures WHERE tenant_id=Arenas.id)
           `, [encrypt(accessToken), publicKey, mpData.user_id ? String(mpData.user_id) : null, tenantId]);
+          if (!connected.changes) throw Error('Arena indisponível para conexão.');
           return res.redirect(`${frontendUrl}/admin/configuracoes?tab=pagamentos&oauth=success`);
         }
       } else {
@@ -462,11 +514,12 @@ router.post('/oauth/exchange', verifyToken, requireGatewayManager, async (req, r
       if (tenantId && accessToken) {
         const connectedId = await consultarContaGateway(accessToken);
         if (String(mpData.user_id) !== connectedId) throw new Error('OAuth account mismatch');
-        await db.runAsync(`
+        const connected = await db.runAsync(`
           UPDATE Arenas
           SET gateway_access_token = ?, gateway_public_key = ?, gateway_user_id = ?
-          WHERE id = ?
+          WHERE id = ? AND NOT EXISTS (SELECT 1 FROM ArenaClosures WHERE tenant_id=Arenas.id)
         `, [encrypt(accessToken), publicKey, mpData.user_id ? String(mpData.user_id) : null, tenantId]);
+        if (!connected.changes) throw Error('Arena indisponível para conexão.');
 
         return res.json({ message: 'Conta Mercado Pago conectada com sucesso!', gateway_connected: true, publicKey });
       }

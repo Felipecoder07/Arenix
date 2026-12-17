@@ -32,6 +32,7 @@ Usar `backend/.env.example` como referência, sem sobrescrever as credenciais lo
 | `APP_TIMEZONE` | `America/Sao_Paulo`, salvo decisão operacional diferente |
 | `SECRETS_KEYRING_FILE` e `SECRETS_ACTIVE_KEY_ID` | Chaves protegidas fora da aplicação; preservar as que decifram dados existentes |
 | `BACKUP_DIR` | Diretório privado, fora da raiz pública |
+| `PRIVACY_JOURNAL_DIR` | Caminho absoluto persistente independente da base operacional, dos uploads e dos backups. Vincular a base vigente antes de iniciar. |
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASS` | Conta transacional autorizada |
 | `GOOGLE_CLIENT_ID` e `VITE_GOOGLE_CLIENT_ID` | IDs correspondentes e origens autorizadas |
 | `ENABLE_PUBLIC_BOOKING_CARD` | `false` no lançamento Pix |
@@ -54,6 +55,7 @@ Publicar `frontend/dist` na raiz estática e `tela cliente/dist` em `/athlete/`.
 
 - [ ] Instalar dependências pelos lockfiles e iniciar uma única instância do backend no modelo atual. O cron é iniciado dentro do processo.
 - [ ] Criar backup consistente e ensaiar migrações em cópia antes de atualizar o banco ativo.
+- [ ] Vincular o registro de exclusões à base vigente e validar recuperação isolada de um backup anterior à exclusão de uma conta. [Procedimento](RESTAURACAO_PRIVACIDADE.md)
 - [ ] Confirmar `FaturasSaaS.gateway_estornado_ref`, adicionada pela inicialização, antes de liberar pagamentos. A proteção não reconstrói estornos anteriores à migração.
 - [ ] Validar DNS, certificados, `nginx -t`, as duas interfaces e reinício automático; bloquear acesso público direto à porta Node.
 - [ ] Habilitar HSTS depois de comprovar HTTPS no destino.

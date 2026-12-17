@@ -45,9 +45,14 @@ async function withIntent(method,reservationId,value,tenantId,create) {
   const amount=Number(value);
   if(!Number.isSafeInteger(amount)||amount<=0) throw httpError(400,'Valor monetário inválido.');
   const selected=await db.transaction(async()=>{
+    await require('./arenaClosureService').assertOpen(tenantId);
     const reservation=await db.getAsync('SELECT * FROM Reservas WHERE id=? AND tenant_id=?',[reservationId,tenantId]);
     if(!reservation||['Cancelada','Cancelamento pendente'].includes(reservation.status)) throw httpError(400,'Reserva indisponível para pagamento.');
     const scope=reservation.grupo_id||'reservation:'+reservation.id;
+    if (await db.getAsync(`SELECT 1 FROM PaymentIntents WHERE tenant_id=? AND scope=? AND method<>?
+      AND (method='Cartao' OR ?='Cartao') AND state IN ('creating','pending','unknown')`, [tenantId,scope,method,method])) {
+      throw httpError(409, 'Existe um pagamento em processamento para esta reserva. Acompanhe a confirmação antes de pagar novamente.');
+    }
     const existing=await db.getAsync("SELECT * FROM PaymentIntents WHERE tenant_id=? AND scope=? AND method=? AND state IN ('creating','pending','unknown')",[tenantId,scope,method]);
     if(existing) {
       if(existing.amount_cents!==amount && method!=='Pix') throw httpError(409,'Já existe uma cobrança em andamento para este pedido.');
@@ -61,6 +66,9 @@ async function withIntent(method,reservationId,value,tenantId,create) {
     const ledger = require('./paymentLedgerService');
     const rows=await ledger.scopeReservations(reservation);
     if(rows.some(r=>['Cancelada','Cancelamento pendente'].includes(r.status))) throw httpError(409,'Pedido contém reserva cancelada.');
+    if (method === 'Cartao' && rows.some(row => row.pix_copia_cola)) {
+      throw httpError(409, 'Esta reserva já tem um Pix emitido. Verifique o pagamento antes de cobrar no cartão.');
+    }
     let balance;
     if (method === 'Pix') {
       balance = await ledger.pixBalanceCents(reservation);
@@ -84,6 +92,7 @@ async function withIntent(method,reservationId,value,tenantId,create) {
     const response=await create(selected.id);
     const responseState = ['rejected','cancelled'].includes(response.status) ? 'failed' : 'pending';
     await db.runAsync("UPDATE PaymentIntents SET state=CASE WHEN state='paid' OR EXISTS(SELECT 1 FROM TransacoesGateway t WHERE t.gateway_ref=? AND t.status IN ('Pago','Estornado','Chargeback')) THEN 'paid' ELSE ? END,gateway_ref=?,response_json=?,updated=? WHERE id=? AND state IN ('creating','pending','unknown','paid')",[response.gateway_ref,responseState,response.gateway_ref,JSON.stringify(response),Date.now(),selected.id]);
+    await require('./arenaClosureService').assertOpen(tenantId);
     if (method === 'Pix') {
       const pix = await db.transaction(async () => {
         const intent = await db.getAsync('SELECT * FROM PaymentIntents WHERE id=?', [selected.id]);

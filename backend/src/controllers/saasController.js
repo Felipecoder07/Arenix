@@ -114,6 +114,7 @@ const toggleArenaStatus = async (req, res) => {
     await db.transaction(async () => {
       const arena = await db.getAsync('SELECT status, motivo_bloqueio FROM Arenas WHERE id=? AND status != -1', [id]);
       if (!arena) throw httpError(404, 'Arena não encontrada.');
+      await require('../services/arenaClosureService').assertOpen(id);
       if (arena.status === status) return;
       await db.runAsync('UPDATE Arenas SET status=?, motivo_bloqueio=? WHERE id=?', [status, status === 0 ? 'manual' : null, id]);
       await db.runAsync('INSERT INTO LogsAuditoria (tenant_id, usuario_id, evento, detalhes, ip) VALUES (?, ?, ?, ?, ?)',
@@ -254,6 +255,7 @@ const deleteArena = async (req, res) => {
 
     await ensureSecuritySchema(db);
     await db.transaction(async () => {
+      await require('../services/arenaClosureService').assertOpen(id);
       const removed = await db.runAsync('UPDATE Arenas SET status=-1 WHERE id=? AND status != -1', [id]);
       if (!removed.changes) throw httpError(404, 'Arena não encontrada.');
       await db.runAsync('UPDATE AuthSessions SET revoked=1 WHERE tenant_id=? OR usuario_id IN (SELECT id FROM Usuarios WHERE tenant_id=?)', [id, id]);
@@ -604,9 +606,14 @@ const toggleUsuarioStatus = async (req, res) => {
   try {
     await ensureSecuritySchema(db);
     await db.transaction(async () => {
-      const user = await db.getAsync('SELECT id, ativo, perfil, tenant_id FROM Usuarios WHERE id = ?', [req.params.id]);
+      const user = await db.getAsync('SELECT id, ativo, perfil, tenant_id, account_deleted_at FROM Usuarios WHERE id = ?', [req.params.id]);
       if (!user) throw httpError(404, 'Usuário não encontrado.');
       if (user.perfil === 'SuperAdmin') throw httpError(403, 'O status de um SuperAdmin não pode ser alterado aqui.');
+      if (user.account_deleted_at) throw httpError(409, 'Esta conta foi excluída.');
+      if (!ativo && await db.getAsync(`SELECT 1 FROM ResponsaveisCadastroArena r JOIN Arenas a ON a.id=r.arena_id
+        LEFT JOIN ArenaClosures c ON c.tenant_id=a.id WHERE r.usuario_id=? AND a.status!=-1 AND c.finalizado_em IS NULL`, [user.id])) {
+        throw httpError(409, 'A arena precisa de um titular ativo até concluir o encerramento ou a transferência.');
+      }
       if (user.ativo !== ativo) await db.runAsync('UPDATE Usuarios SET ativo = ? WHERE id = ?', [ativo, user.id]);
       if (ativo === 0 || user.ativo !== ativo) await revokeUser(user.id);
       await auditManagedUser(req, user, 'SaaS: Status Usuário Alterado', `Estado solicitado: ${ativo === 1 ? 'Ativo' : 'Inativo'}.`);

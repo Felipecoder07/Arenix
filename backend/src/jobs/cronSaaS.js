@@ -4,6 +4,9 @@ const db = require('../config/database');
 const dates = require('../utils/dateUtils');
 const { alinharVencimento, congelarPeriodos, dataCadastro } = require('../services/saasCalendarService');
 const { enviarAvisosVencimento } = require('../services/saasBillingService');
+const { aplicarAgendamento, encerrarAjusteVencido } = require('../services/saasPlanChangeService');
+const { valorDoCiclo } = require('../services/saasPlanPrice');
+const { encerrarAssinaturasVencidas } = require('../services/saasSubscriptionCancellation');
 const { executarBloqueioInadimplencia } = require('./bloqueioInadimplencia');
 const { executarLimpezaFantasmas } = require('./limpezaFantasmas');
 const { processarOutbox } = require('./reconciliacaoOutbox');
@@ -11,12 +14,19 @@ const { processarOutbox } = require('./reconciliacaoOutbox');
 // A transaction protects catch-up against simultaneous cron/manual executions.
 async function gerarFaturasVencidas(hoje = dates.getTodayString()) {
   return db.transaction(async () => {
+    await encerrarAssinaturasVencidas(hoje);
     const arenas = await db.allAsync(`SELECT a.*, p.nome AS plano_nome, p.valor_mensal, p.valor_anual
       FROM Arenas a JOIN PlanosSaaS p ON p.id = a.plano_id
-      WHERE a.status = 1 AND (a.trial_expira_em IS NULL OR a.trial_expira_em <= ?)`, [hoje]);
+      WHERE a.status = 1 AND a.assinatura_encerra_em IS NULL
+        AND (a.trial_expira_em IS NULL OR a.trial_expira_em <= ?)`, [hoje]);
     let geradas = 0;
     for (const arena of arenas) {
-      const faturas = (await congelarPeriodos(arena)).filter(f => ['Paga', 'Pendente', 'Atrasada'].includes(f.status));
+      await encerrarAjusteVencido(arena.id, hoje);
+      const faturas = (await congelarPeriodos(arena))
+        .filter(f => ['Paga', 'Pendente', 'Atrasada'].includes(f.status) && f.ajuste_plano !== 'proporcional'
+          && (f.ajuste_plano !== 'novo_ciclo' || f.status === 'Paga'))
+        .map(f => ({ ...f, periodo_fim: f.cobertura_substituida_em || f.periodo_fim }))
+        .filter(f => f.periodo_fim > f.data_vencimento);
       // Start with the earliest known invoice, not the most recent one: advance
       // payments must not hide gaps. For a new subscription use its actual start.
       let vencimento = faturas[0]?.data_vencimento || arena.trial_expira_em || dataCadastro(arena.criado_em);
@@ -29,18 +39,34 @@ async function gerarFaturasVencidas(hoje = dates.getTodayString()) {
         await db.runAsync('UPDATE Arenas SET dia_vencimento = ? WHERE id = ?', [dia, arena.id]);
       }
       while (vencimento <= hoje) {
+        if (arena.plano_agendado_id && arena.plano_agendado_inicio <= vencimento) {
+          const resultado = await aplicarAgendamento(arena);
+          if (!resultado) break;
+          if (resultado.criada) {
+            faturas.push(resultado.fatura);
+            geradas++;
+          }
+          const plano = await db.getAsync('SELECT nome, valor_mensal, valor_anual FROM PlanosSaaS WHERE id=?', [arena.plano_agendado_id]);
+          arena.plano_id = arena.plano_agendado_id;
+          arena.plano_agendado_id = null;
+          arena.plano_nome = plano.nome;
+          arena.valor_mensal = plano.valor_mensal;
+          arena.valor_anual = plano.valor_anual;
+          arena.ciclo_cobranca = arena.plano_agendado_ciclo;
+          dia = Number(arena.plano_agendado_inicio.slice(8));
+        }
         const cobradas = faturas.filter(f => f.data_vencimento <= vencimento && f.periodo_fim > vencimento);
         if (cobradas.length) {
-          vencimento = alinharVencimento(cobradas.reduce((end, f) => f.periodo_fim > end ? f.periodo_fim : end, vencimento), dia);
+          const fimCoberto = cobradas.reduce((end, f) => f.periodo_fim > end ? f.periodo_fim : end, vencimento);
+          vencimento = arena.plano_agendado_id && arena.plano_agendado_inicio === fimCoberto
+            ? fimCoberto : alinharVencimento(fimCoberto, dia);
           continue;
         }
         const ciclo = arena.ciclo_cobranca || 'mensal';
         let fim = dates.calcularProximaDataVencimento(vencimento, dia, ciclo);
         // A previously billed future interval must never be billed twice.
         const futura = faturas.find(f => f.data_vencimento > vencimento && f.data_vencimento < fim);
-        let valor = ciclo === 'anual'
-          ? arena.valor_anual * 12
-          : arena.valor_mensal;
+        let valor = valorDoCiclo(arena, ciclo);
         if (!Number.isSafeInteger(valor) || valor <= 0) {
           logger.error('Preço indisponível para geração de fatura SaaS', { arena_id: arena.id, ciclo });
           break;
@@ -80,9 +106,19 @@ const startSaaSCron = () => {
   cron.schedule('* * * * *', () => {
     require('../services/comunicadoService').processar().catch(error => logger.error('[Comunicados CRON]', error));
   });
+  cron.schedule('* * * * *', () => {
+    require('../services/bookingConfirmationEmailService').processarPendentes()
+      .catch(error => logger.error('[Confirmações de reserva CRON]', error));
+    require('../services/manualPaymentReceiptEmailService').processarPendentes()
+      .catch(error => logger.error('[Comprovantes de pagamento CRON]', error));
+  });
   cron.schedule('0 0 * * *', processSaaS, { timezone: process.env.APP_TIMEZONE || 'America/Sao_Paulo' });
   cron.schedule('*/5 * * * *', () => {
-    processarOutbox().catch(error => logger.error('[Reconciliação CRON Error]', error));
+    processarOutbox().then(() => require('../services/arenaClosureService').processClosures())
+      .catch(error => logger.error('[Reconciliação CRON Error]', error));
+  });
+  cron.schedule('*/5 * * * *', () => {
+    require('../services/privacyDeletion').flush().catch(error => logger.error('Exclusões aguardam o registro de privacidade.', error));
   });
   logger.log('Serviço de CRON Financeiro (SaaS) inicializado.');
 };

@@ -3,6 +3,8 @@ const { lerPolitica } = require('./saasCalendarService');
 const dates = require('../utils/dateUtils');
 
 const overdueInvoice = `f.status IN ('Pendente', 'Atrasada')
+  AND f.ajuste_plano IS NOT 'proporcional' AND f.ajuste_plano IS NOT 'novo_ciclo'
+  AND NOT EXISTS (SELECT 1 FROM Arenas ag WHERE ag.id=f.tenant_id AND ag.plano_agendado_fatura_id=f.id)
   AND date(f.data_vencimento, '+' || ? || ' days') < date(?)`;
 
 async function billingWindow() {

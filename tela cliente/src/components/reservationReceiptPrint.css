@@ -1,0 +1,54 @@
+@page reservation-receipt {
+  size: A4;
+  margin: 15mm;
+}
+
+@media print {
+  body:has(> .reservation-receipt-layer) {
+    background: #fff;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  /* The receipt is mounted directly under body, outside the reservation list. */
+  body:has(> .reservation-receipt-layer) > :not(.reservation-receipt-layer),
+  .reservation-receipt-layer .reservation-receipt-controls {
+    display: none !important;
+  }
+
+  body > .reservation-receipt-layer {
+    page: reservation-receipt;
+    position: static;
+    display: block;
+    padding: 0;
+    background: #fff;
+    backdrop-filter: none;
+    animation: none;
+  }
+
+  .reservation-receipt-layer .reservation-receipt {
+    position: static;
+    width: 100%;
+    max-width: 150mm;
+    margin: 0 auto;
+    padding: 0;
+    overflow: visible;
+    border-radius: 0;
+    box-shadow: none;
+    animation: none;
+  }
+
+  .reservation-receipt .reservation-receipt-details {
+    box-shadow: none;
+    background: #fff;
+    font-size: 10pt;
+    line-height: 1.45;
+    break-inside: avoid;
+  }
+
+  .reservation-receipt .reservation-receipt-reference {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}

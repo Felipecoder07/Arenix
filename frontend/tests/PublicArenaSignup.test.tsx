@@ -9,7 +9,12 @@ const privacy = 'https://legal.example.test/privacidade';
 
 afterEach(() => vi.unstubAllGlobals());
 
-function mockCheckout(checkAvailability: () => Promise<Response>, loadPlans = async () => Response.json([])) {
+const plans = [
+  { id: 1, nome: 'Basic', max_quadras: 8, max_usuarios: 12, valor_mensal: 59.99, valor_anual: 49.99 },
+  { id: 2, nome: 'Pro', max_quadras: 10, max_usuarios: 10, valor_mensal: 79.99, valor_anual: 69.99 },
+];
+
+function mockCheckout(checkAvailability: () => Promise<Response>, loadPlans = async () => Response.json(plans), url = '/cadastro') {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     switch (String(input)) {
       case statusUrl: return checkAvailability();
@@ -19,7 +24,7 @@ function mockCheckout(checkAvailability: () => Promise<Response>, loadPlans = as
   });
   vi.stubGlobal('fetch', fetchMock);
 
-  render(<MemoryRouter initialEntries={['/cadastro']}><Checkout /></MemoryRouter>);
+  render(<MemoryRouter initialEntries={[url]}><Checkout /></MemoryRouter>);
   return fetchMock;
 }
 
@@ -43,8 +48,8 @@ test.each(['HTTP 503', 'resposta com URL inválida'])('recupera a disponibilidad
   const checkAvailability = vi.fn<() => Promise<Response>>()
     .mockResolvedValueOnce(failure === 'HTTP 503'
       ? Response.json({}, { status: 503 })
-      : Response.json({ habilitado: true, termos_url: 'http://legal.example.test/termos', privacidade_url: privacy }))
-    .mockResolvedValueOnce(Response.json({ habilitado: true, termos_url: terms, privacidade_url: privacy }));
+      : Response.json({ habilitado: true, termos_url: 'http://legal.example.test/termos', privacidade_url: privacy, trial_dias: 14 }))
+    .mockResolvedValueOnce(Response.json({ habilitado: true, termos_url: terms, privacidade_url: privacy, trial_dias: 14 }));
   mockCheckout(checkAvailability);
 
   expect(await screen.findByRole('alert')).toHaveTextContent('Não foi possível verificar a disponibilidade do cadastro.');
@@ -52,27 +57,23 @@ test.each(['HTTP 503', 'resposta com URL inválida'])('recupera a disponibilidad
   expect(screen.getByRole('link', { name: 'Entrar' })).toHaveAttribute('href', '/login');
   fireEvent.click(screen.getByRole('button', { name: 'Tentar novamente' }));
 
-  expect(await screen.findByRole('button', { name: 'Criar conta e começar grátis' })).toBeEnabled();
+  fireEvent.click(await screen.findByRole('radio', { name: 'Basic mensal' }));
+  expect(screen.getByRole('button', { name: 'Criar conta e começar grátis' })).toBeEnabled();
   expect(screen.getByPlaceholderText('Ex: Arena Beach Prime')).toBeEnabled();
   expect(screen.getByRole('link', { name: 'Termos de Uso' })).toHaveAttribute('href', terms);
   expect(screen.getByRole('link', { name: 'Política de Privacidade' })).toHaveAttribute('href', privacy);
   expect(checkAvailability).toHaveBeenCalledTimes(2);
 });
 
-test('preserva o plano escolhido manualmente quando o catálogo chega depois', async () => {
+test('preserva a oferta da URL ao carregar o catálogo e permite trocar plano e ciclo', async () => {
   let resolvePlans!: (response: Response) => void;
   const pendingPlans = new Promise<Response>(resolve => { resolvePlans = resolve; });
-  mockCheckout(async () => Response.json({ habilitado: true, termos_url: terms, privacidade_url: privacy }), () => pendingPlans);
-
-  const basic = await screen.findByText('Basic', { exact: true });
-  fireEvent.click(basic);
-  expect(basic.closest('.cursor-pointer')).toHaveClass('bg-[#F1EDE6]');
-
-  resolvePlans(Response.json([
-    { id: 1, nome: 'Basic', max_quadras: 8, max_usuarios: 12, valor_mensal: 59.99 },
-    { id: 2, nome: 'Pro', max_quadras: 10, max_usuarios: 10, valor_mensal: 79.99 },
-  ]));
+  mockCheckout(async () => Response.json({ habilitado: true, termos_url: terms, privacidade_url: privacy, trial_dias: 14 }), () => pendingPlans, '/cadastro?plano=1&ciclo=anual');
+  expect(await screen.findByRole('button', { name: 'Criar conta e começar grátis' })).toBeDisabled();
+  resolvePlans(Response.json(plans));
   await screen.findByText('Até 8 quadras — Até 12 usuários');
-  expect(screen.getByText('Basic', { exact: true }).closest('.cursor-pointer')).toHaveClass('bg-[#F1EDE6]');
-  expect(screen.getByText('Pro', { exact: true }).closest('.cursor-pointer')).not.toHaveClass('bg-[#F1EDE6]');
+  expect(screen.getByRole('radio', { name: 'Basic anual' })).toBeChecked();
+  fireEvent.click(screen.getByRole('radio', { name: 'Pro mensal' }));
+  expect(screen.getByRole('radio', { name: 'Pro mensal' })).toBeChecked();
+  expect(screen.getByRole('radio', { name: 'Basic anual' })).not.toBeChecked();
 });

@@ -103,6 +103,7 @@ const relatorioFaturamento = async (req, res) => {
              r.status_pagamento, r.status, c.nome AS cliente_nome, q.nome AS quadra_nome,
              u.nome AS operador_nome,
              COALESCE((SELECT SUM(valor) FROM Pagamentos WHERE reserva_id = r.id), 0) AS total_pago,
+             COALESCE((SELECT SUM(desconto_centavos) FROM Pagamentos WHERE reserva_id = r.id), 0) AS desconto_centavos,
              COALESCE((SELECT GROUP_CONCAT(DISTINCT metodo) FROM Pagamentos WHERE reserva_id = r.id AND metodo != 'Estorno'), '—') AS metodos
       FROM Reservas r
       JOIN Clientes c ON r.cliente_id = c.id
@@ -114,7 +115,7 @@ const relatorioFaturamento = async (req, res) => {
       LIMIT ? OFFSET ?
     `, [...context.params, context.pagination.limite, context.pagination.offset]);
     res.json({
-      reservas: reservas.map(row => ({ ...row, valor_total: row.valor_total / 100, total_pago: row.total_pago / 100 })),
+      reservas: reservas.map(({ desconto_centavos, ...row }) => ({ ...row, valor_total: row.valor_total / 100, total_pago: row.total_pago / 100, desconto: desconto_centavos / 100 })),
       totais: { bruto: summary.bruto / 100, pago: summary.pago / 100, pendente: summary.pendente / 100 },
       periodo: { inicio: context.inicio, fim: context.fim },
       paginacao: paginationResult(summary.total, context.pagination)

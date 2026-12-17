@@ -68,6 +68,7 @@ it('permite recuperar um envio falho sem duplicar arena ou usuário e atualiza o
 
 it('retorna conflito quando já há um reenvio em curso para a mesma arena', async () => {
   const master = await fixture.login(app, actors.master);
+  const otherSession = await fixture.login(app, actors.master);
   const id = await createArena(master);
   let startDelivery;
   let completeDelivery;
@@ -85,7 +86,7 @@ it('retorna conflito quando já há um reenvio em curso para a mesma arena', asy
     expect(await activationDetails(master, id)).toMatchObject({
       status: 'pendente', resultado_envio: 'enviando', pode_reenviar: false,
     });
-    expect((await resend(master, id)).status).toBe(409);
+    expect((await resend(otherSession, id)).status).toBe(409);
     expect(mail.sendEmail).toHaveBeenCalledTimes(2);
   } finally {
     completeDelivery(true);

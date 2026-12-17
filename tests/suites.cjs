@@ -28,7 +28,7 @@ const flows = {
   },
   atleta: {
     description: 'Portal, identidade, reservas, checkout de visitante e recuperação de Pix',
-    backend: ['functional_e2e', 'athlete_auth', 'guest_checkout', 'universal_account_multiarena', 'booking_price', 'arena_timezone'],
+    backend: ['functional_e2e', 'athlete_auth', 'athlete_google_deletion', 'guest_checkout', 'universal_account_multiarena', 'booking_price', 'arena_timezone'],
     painel: ['ArenaPortal', 'ArenaPortalButton'],
     portal: ['CourtSelector', 'DateCarousel', 'SlotGrid', 'StepIndicator', 'PixRecovery', 'apiFetch', 'format']
   },
@@ -43,7 +43,7 @@ const flows = {
   },
   seguranca: {
     description: 'Sessão, CSRF, autorização, isolamento, segredos e arquivos públicos',
-    backend: ['auth', 'recovery', 'cors', 'proxy_security', 'public_files', 'security_block1', 'security_block2',
+    backend: ['auth', 'auth_rate_limits', 'recovery', 'cors', 'proxy_security', 'public_files', 'security_block1', 'security_block2',
       'security_browser', 'security_audit_regression', 'security_concurrency', 'security_database',
       'security_env', 'security_remediation', 'secret_rotation'],
     painel: ['apiFetch', 'ArenaAccess', 'ReauthenticationAction', 'SessionGuard', 'SessionConsumers', 'session']

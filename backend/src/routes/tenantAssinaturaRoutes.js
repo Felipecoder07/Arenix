@@ -1,18 +1,37 @@
 const logger = require('../utils/safeLogger').forModule('tenantAssinaturaRoutes');
 const { requirePermission } = require('../utils/permissions');
-const { simulationAllowed } = require('../utils/security');
+const { httpError, publicError, simulationAllowed } = require('../utils/security');
 const express = require('express');
 const router = express.Router();
 const db = require('../config/database');
 const { verifyToken } = require('../middlewares/auth');
 const saasBillingService = require('../services/saasBillingService');
+const { contarQuadrasAtivas } = require('../services/arenaPlanService');
+const { cotarTroca, validarCapacidade, emitirFaturaAgendada, limparAgendamento } = require('../services/saasPlanChangeService');
 const logAuditEvent = require('../utils/auditLogger');
-const { formatarCompetencia, calcularProximaDataVencimento, calcularDiasRestantesTrial, NOMES_MESES } = require('../utils/dateUtils');
-const { fimPeriodo, alinharVencimento } = require('../services/saasCalendarService');
+const { formatarCompetencia, calcularProximaDataVencimento, diasEntreDatas, NOMES_MESES } = require('../utils/dateUtils');
+const { fimPeriodo, alinharVencimento, duracaoTrial } = require('../services/saasCalendarService');
+const subscriptionCancellation = require('../services/saasSubscriptionCancellation');
 
 // Todas as rotas requerem usuário autenticado com perfil Administrador ou Gerente da Arena
 router.use(verifyToken);
 router.use(requirePermission('subscription.manage'));
+
+router.get('/cancelamento', requirePermission('subscription.cancel'), async (req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store').json(await subscriptionCancellation.resumo(req.user.tenant_id));
+  } catch (error) {
+    res.status(error.status || 500).json({ error: publicError(error, 'Não foi possível consultar o cancelamento.') });
+  }
+});
+
+router.post('/cancelamento', requirePermission('subscription.cancel'), require('../middlewares/rateLimiter').recoveryLimiter, async (req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store').json(await subscriptionCancellation.cancelar(req));
+  } catch (error) {
+    res.status(error.status || 500).json({ error: publicError(error, 'Não foi possível cancelar a assinatura.') });
+  }
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. GET /api/tenant/assinatura/plano
@@ -25,8 +44,7 @@ function calcularMetricasCoberturaEAssinatura({ arena, todasFaturas, faturasPaga
   let proximaCompetencia = null;
 
   if (faturasPagas.length > 0) {
-    const ultimaPaga = faturasPagas[faturasPagas.length - 1];
-    coberturaAte = fimPeriodo(ultimaPaga, diaVenc);
+    coberturaAte = faturasPagas.map(f => f.cobertura_substituida_em || fimPeriodo(f, diaVenc)).sort().at(-1);
     proximoVencimento = alinharVencimento(coberturaAte, diaVenc);
 
     const [anoHoje, mesHoje] = hojeStr.split('-').map(Number);
@@ -46,8 +64,9 @@ function calcularMetricasCoberturaEAssinatura({ arena, todasFaturas, faturasPaga
   let faturaAtual = null;
   if (faturasPendentes.length > 0) {
     faturaAtual = faturasPendentes[0];
-    proximoVencimento = faturaAtual.data_vencimento;
-    proximaCompetencia = formatarCompetencia(faturaAtual.data_vencimento, faturaAtual.ciclo || cicloArena);
+    const renovacaoPendente = faturasPendentes.find(f => !f.ajuste_plano);
+    if (renovacaoPendente) proximoVencimento = renovacaoPendente.data_vencimento;
+    if (proximoVencimento) proximaCompetencia = formatarCompetencia(proximoVencimento, renovacaoPendente?.ciclo || cicloArena);
   } else {
     const ultimaFatura = todasFaturas.length > 0 ? todasFaturas[todasFaturas.length - 1] : null;
     const dataProx = ultimaFatura 
@@ -72,10 +91,14 @@ router.get('/plano', async (req, res) => {
 
   try {
     const arena = await db.getAsync(`
-      SELECT a.id, a.nome, a.status as arena_status, a.dia_vencimento, a.trial_expira_em, a.ciclo_cobranca,
-             p.id as plano_id, p.nome as plano_nome, p.max_quadras, p.max_usuarios, p.valor_mensal, p.valor_anual
+      SELECT a.id, a.nome, a.status as arena_status, a.dia_vencimento, a.criado_em, a.trial_expira_em, a.ciclo_cobranca,
+             a.assinatura_encerra_em, a.assinatura_cancelada_em,
+             p.id as plano_id, p.nome as plano_nome, p.max_quadras, p.max_usuarios, p.valor_mensal, p.valor_anual,
+             a.plano_agendado_id, a.plano_agendado_ciclo, a.plano_agendado_inicio, a.plano_agendado_valor,
+             a.plano_agendado_fatura_id, a.plano_agendado_impedimento, destino.nome AS plano_agendado_nome
       FROM Arenas a
       LEFT JOIN PlanosSaaS p ON a.plano_id = p.id
+      LEFT JOIN PlanosSaaS destino ON destino.id = a.plano_agendado_id
       WHERE a.id = ?
     `, [tenantId]);
 
@@ -83,26 +106,32 @@ router.get('/plano', async (req, res) => {
       return res.status(404).json({ error: 'Arena não encontrada.' });
     }
 
-    const countQuadras = await db.getAsync('SELECT COUNT(*) as total FROM Quadras WHERE tenant_id = ? AND status != "Excluida"', [tenantId]);
+    const quadrasAtivas = await contarQuadrasAtivas(tenantId);
     const countUsuarios = await db.getAsync("SELECT COUNT(*) as total FROM Usuarios WHERE tenant_id = ? AND ativo = 1 AND (perfil IS NULL OR (perfil != 'Cliente' AND perfil != 'cliente'))", [tenantId]);
 
     const todasFaturas = await db.allAsync(`
-      SELECT id, valor, data_vencimento, data_pagamento, status, ciclo, descricao, periodo_fim
+      SELECT id, valor, data_vencimento, data_pagamento, status, ciclo, descricao, periodo_fim, ajuste_plano, cobertura_substituida_em
       FROM FaturasSaaS
       WHERE tenant_id = ?
       ORDER BY data_vencimento ASC, id ASC
     `, [tenantId]);
 
-    const faturasPagas = todasFaturas.filter(f => f.status === 'Paga');
+    const faturasCobertura = todasFaturas.filter(f => f.ajuste_plano !== 'proporcional' &&
+      (f.ajuste_plano !== 'novo_ciclo' || f.status === 'Paga') && f.status !== 'Cancelada' &&
+      (!f.cobertura_substituida_em || f.cobertura_substituida_em > f.data_vencimento));
+    const faturasPagas = faturasCobertura.filter(f => f.status === 'Paga');
     const faturasPendentes = todasFaturas.filter(f => f.status === 'Pendente' || f.status === 'Atrasada');
 
     const diaVenc = arena.dia_vencimento || 10;
     const cicloArena = arena.ciclo_cobranca || 'mensal';
     const hojeStr = require('../utils/dateUtils').getTodayString();
+    const diasAteExpirar = diasEntreDatas(hojeStr, arena.trial_expira_em);
+    if (diasAteExpirar === null) arena.trial_expira_em = null;
+    const diasRestantesTrial = Math.max(0, diasAteExpirar ?? 0);
 
     const { coberturaAte, proximoVencimento, mesesAdiantados, proximaCompetencia, faturaAtual } = calcularMetricasCoberturaEAssinatura({
       arena,
-      todasFaturas,
+      todasFaturas: faturasCobertura,
       faturasPagas,
       faturasPendentes,
       diaVenc,
@@ -110,19 +139,24 @@ router.get('/plano', async (req, res) => {
       hojeStr
     });
 
-    const emTrial = !!(arena.trial_expira_em && arena.trial_expira_em > hojeStr);
-    const diasRestantesTrial = emTrial ? calcularDiasRestantesTrial(arena.trial_expira_em) : 0;
-
     res.json({
       arena_id: arena.id,
       arena_nome: arena.nome,
-      arena_status: arena.arena_status,
+      arena_status: arena.assinatura_encerra_em && arena.assinatura_encerra_em <= hojeStr ? 0 : arena.arena_status,
+      assinatura_encerra_em: arena.assinatura_encerra_em,
+      assinatura_cancelada_em: arena.assinatura_cancelada_em,
       dia_vencimento: arena.dia_vencimento,
       trial_expira_em: arena.trial_expira_em,
-      em_trial: emTrial,
+      em_trial: diasRestantesTrial > 0,
       dias_restantes_trial: diasRestantesTrial,
+      dias_totais_trial: duracaoTrial(arena.criado_em, arena.trial_expira_em, hojeStr),
       ciclo_cobranca: cicloArena,
       cobertura_ate: coberturaAte,
+      troca_agendada: arena.plano_agendado_id ? {
+        plano_nome: arena.plano_agendado_nome, ciclo: arena.plano_agendado_ciclo, inicio: arena.plano_agendado_inicio,
+        valor: arena.plano_agendado_valor / 100, fatura_id: arena.plano_agendado_fatura_id,
+        impedimento: arena.plano_agendado_impedimento,
+      } : null,
       proximo_vencimento: proximoVencimento,
       meses_adiantados: mesesAdiantados,
       proxima_competencia: proximaCompetencia,
@@ -135,7 +169,7 @@ router.get('/plano', async (req, res) => {
         max_usuarios: arena.max_usuarios || 0,
       },
       uso: {
-        quadras_usadas: countQuadras ? countQuadras.total : 0,
+        quadras_usadas: quadrasAtivas,
         usuarios_usados: countUsuarios ? countUsuarios.total : 0,
       },
       fatura_atual: faturaAtual ? { ...faturaAtual, valor: faturaAtual.valor / 100 } : null,
@@ -158,7 +192,7 @@ router.get('/faturas', async (req, res) => {
 
   try {
     const faturas = await db.allAsync(`
-      SELECT f.id, f.valor, f.data_vencimento, f.data_pagamento, f.status,
+      SELECT f.id, f.valor, f.data_vencimento, f.data_pagamento, f.status, f.cancelada_por_encerramento,
              f.gateway_ref, f.copia_cola, f.qr_expira_em, f.metodo_pagamento,
              f.ciclo, f.descricao, f.periodo_fim,
              p.nome as plano_nome
@@ -300,6 +334,7 @@ router.post('/faturas/:id/simular-pagamento', async (req, res) => {
       return res.status(403).json({ error: 'Acesso negado. Esta fatura não pertence à sua arena.' });
     }
 
+    if (fatura.status === 'Cancelada') return res.status(409).json({ error: 'Fatura indisponível para pagamento.' });
     let gatewayRef = fatura.gateway_ref;
     if (!gatewayRef) {
       gatewayRef = `SIM_SAAS_FATURA_${fatura.id}_${Date.now()}`;
@@ -432,142 +467,96 @@ router.get('/planos-disponiveis', async (req, res) => {
   }
 });
 
-async function validarCapacidadeNovoPlano(tenantId, novoPlano) {
-  const [countQuadras, countUsuarios] = await Promise.all([
-    db.getAsync('SELECT COUNT(*) as total FROM Quadras WHERE tenant_id = ? AND status != "Excluida"', [tenantId]),
-    db.getAsync("SELECT COUNT(*) as total FROM Usuarios WHERE tenant_id = ? AND ativo = 1 AND (perfil IS NULL OR (perfil != 'Cliente' AND perfil != 'cliente'))", [tenantId])
-  ]);
-
-  const quadrasAtuais = countQuadras ? countQuadras.total : 0;
-  const usuariosAtuais = countUsuarios ? countUsuarios.total : 0;
-
-  if (novoPlano.max_quadras > 0 && quadrasAtuais > novoPlano.max_quadras) {
-    throw new Error(`Sua arena possui ${quadrasAtuais} quadras ativas, excedendo o limite de ${novoPlano.max_quadras} do plano ${novoPlano.nome}. Remova ou arquive quadras excedentes antes de migrar para este plano.`);
-  }
-
-  if (novoPlano.max_usuarios > 0 && usuariosAtuais > novoPlano.max_usuarios) {
-    throw new Error(`Sua arena possui ${usuariosAtuais} funcionários ativos, excedendo o limite de ${novoPlano.max_usuarios} do plano ${novoPlano.nome}. Remova ou desative funcionários excedentes antes de migrar para este plano.`);
-  }
+function resumoTroca(c) {
+  return {
+    tipo: c.tipo, plano_nome: c.destino.nome, ciclo: c.ciclo, valor_centavos: c.valor,
+    recorrencia_centavos: c.integral, credito_centavos: c.credito, inicio: c.inicio, fim: c.fim,
+  };
 }
 
-function calcularValoresUpgradePlano(novoPlano, ciclo) {
-  const { httpError } = require('../utils/security');
-  if (ciclo !== undefined && !['mensal', 'anual'].includes(ciclo)) throw httpError(400, 'Ciclo inválido.');
-  if (/enterprise/i.test(novoPlano.nome) || novoPlano.valor_mensal === 0) {
-    throw httpError(409, 'Este plano deve ser contratado com um consultor.');
-  }
-  const cicloEscolhido = ciclo === 'anual' ? 'anual' : 'mensal';
-  let valorFinal = novoPlano.valor_mensal;
-  let descricaoFinal = `Assinatura Plano ${novoPlano.nome} (Mensal)`;
-
-  if (cicloEscolhido === 'anual') {
-    valorFinal = novoPlano.valor_anual * 12;
-    descricaoFinal = `Assinatura Plano ${novoPlano.nome} (Anual - 12 meses)`;
-  }
-
-  if (!Number.isSafeInteger(valorFinal) || valorFinal <= 0) throw httpError(409, 'Preço indisponível para este ciclo.');
-  return { cicloEscolhido, valorFinal, descricaoFinal };
-}
-
-async function obterOuCriarFaturaUpgrade({ tenantId, novoPlano, valorFinal, cicloEscolhido, descricaoFinal, hoje, valorConfirmado }) {
-  return db.transaction(async () => {
-    const { httpError } = require('../utils/security');
-    const planoAtual = await db.getAsync('SELECT * FROM PlanosSaaS WHERE id = ?', [novoPlano.id]);
-    const precoAtual = calcularValoresUpgradePlano(planoAtual, cicloEscolhido).valorFinal;
-    if (precoAtual !== valorFinal || (valorConfirmado !== undefined && valorConfirmado !== precoAtual)) {
-      throw httpError(409, 'O preço do plano mudou. Consulte os planos e confirme novamente.');
-    }
-    await validarCapacidadeNovoPlano(tenantId, planoAtual);
-    const pendentes = await db.allAsync(
-      "SELECT * FROM FaturasSaaS WHERE tenant_id = ? AND status IN ('Pendente', 'Atrasada') ORDER BY id DESC", [tenantId]);
-    const divergente = pendentes.some(f => Number(f.plano_id) !== Number(novoPlano.id) ||
-      Number(f.valor) !== Number(valorFinal) || (f.ciclo || 'mensal') !== cicloEscolhido);
-    if (divergente) {
-      throw require('../utils/security').httpError(409,
-        'Regularize as faturas em aberto antes de trocar de plano ou ciclo. Os Pix emitidos continuam vinculados às faturas originais.');
-    }
-    let faturaId = pendentes[0]?.id;
-    if (!faturaId) {
-      const arena = await db.getAsync('SELECT plano_id, ciclo_cobranca FROM Arenas WHERE id = ?', [tenantId]);
-      if (arena.plano_id === novoPlano.id && (arena.ciclo_cobranca || 'mensal') === cicloEscolhido) {
-        throw httpError(409, 'Este plano e ciclo já estão ativos. Consulte suas faturas para renovar.');
-      }
-      const result = await db.runAsync(`
-        INSERT INTO FaturasSaaS (tenant_id, plano_id, valor, ciclo, descricao, data_vencimento, periodo_fim, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'Pendente')`,
-      [tenantId, novoPlano.id, valorFinal, cicloEscolhido, descricaoFinal, hoje,
-        calcularProximaDataVencimento(hoje, Number(hoje.slice(8, 10)), cicloEscolhido)]);
-      faturaId = result.lastID;
-    }
-    await db.runAsync('UPDATE Arenas SET fatura_plano_pendente_id = ? WHERE id = ?', [faturaId, tenantId]);
-    return faturaId;
-  });
-}
-
-// 7. POST /api/tenant/assinatura/solicitar-upgrade
-// Processa a solicitação de upgrade/troca de plano feita pelo gestor da arena.
-// ─────────────────────────────────────────────────────────────────────────────
-router.post('/solicitar-upgrade', async (req, res) => {
-  const tenantId = req.user.tenant_id;
-  const { plano_id, ciclo, valor_confirmado_centavos } = req.body;
-
-  if (!tenantId) {
-    return res.status(400).json({ error: 'Tenant ID não associado ao usuário.' });
-  }
-  if (!plano_id) {
-    return res.status(400).json({ error: 'ID do plano desejado não fornecido.' });
-  }
-
+router.post('/prever-troca', async (req, res) => {
   try {
-    const [arena, novoPlano] = await Promise.all([
-      db.getAsync('SELECT id, nome, plano_id, status FROM Arenas WHERE id = ?', [tenantId]),
-      db.getAsync('SELECT * FROM PlanosSaaS WHERE id = ?', [plano_id])
-    ]);
-
-    if (!arena) {
-      return res.status(404).json({ error: 'Arena não encontrada.' });
-    }
-    if (!novoPlano) {
-      return res.status(404).json({ error: 'Plano solicitado não encontrado.' });
-    }
-
-    await validarCapacidadeNovoPlano(tenantId, novoPlano);
-
-    const { cicloEscolhido, valorFinal, descricaoFinal } = calcularValoresUpgradePlano(novoPlano, ciclo);
-    const hoje = require('../utils/dateUtils').getTodayString();
-
-    const faturaId = await obterOuCriarFaturaUpgrade({
-      tenantId,
-      novoPlano,
-      valorFinal,
-      cicloEscolhido,
-      descricaoFinal,
-      hoje,
-      valorConfirmado: valor_confirmado_centavos
-    });
-
-    const pixData = await gerarPixComFatura(faturaId);
-
-    logAuditEvent(
-      req.user.id,
-      'SaaS: Solicitação de Upgrade',
-      `Arena '${arena.nome}' (ID: ${tenantId}) solicitou upgrade para o Plano ${novoPlano.nome} (Ciclo: ${cicloEscolhido}, Fatura #${faturaId}, Valor: R$ ${valorFinal}).`,
-      req.headers['x-forwarded-for'] || req.ip
-    );
-
-    res.json({
-      fatura_id: faturaId,
-      valor: valorFinal / 100,
-      ciclo: cicloEscolhido,
-      descricao: descricaoFinal,
-      plano_nome: novoPlano.nome,
-      pix: pixData
-    });
+    const { plano_id, ciclo, momento } = req.body;
+    const cotacao = await cotarTroca(req.user.tenant_id, plano_id, ciclo, momento);
+    await validarCapacidade(req.user.tenant_id, cotacao.destino);
+    res.json(resumoTroca(cotacao));
   } catch (err) {
-    logger.error('[Solicitar Upgrade Error]', err);
-    res.status(err.status || 400).json({ ...require('../utils/paymentProviderError').paymentErrorBody(err, 'Erro ao processar solicitação de upgrade.'), fatura_id: err.fatura_id });
+    res.status(err.status || 500).json({ error: publicError(err, 'Não foi possível calcular a troca de plano.') });
   }
 });
+
+router.delete('/troca-agendada', async (req, res) => {
+  try {
+    await db.transaction(async () => {
+      const arena = await db.getAsync('SELECT * FROM Arenas WHERE id=?', [req.user.tenant_id]);
+      if (!arena?.plano_agendado_id) return;
+      if (arena.plano_agendado_fatura_id) {
+        throw httpError(409, 'Já existe uma fatura vinculada à troca. Entre em contato para regularizar a alteração.');
+      }
+      await db.runAsync(`UPDATE Arenas SET ${limparAgendamento} WHERE id=?`, [arena.id]);
+    });
+    res.status(204).end();
+  } catch (err) {
+    res.status(err.status || 500).json({ error: publicError(err, 'Não foi possível cancelar o agendamento.') });
+  }
+});
+
+router.post('/solicitar-upgrade', async (req, res) => {
+  const tenantId = req.user.tenant_id;
+  const { plano_id, ciclo, momento, valor_confirmado_centavos, inicio_confirmado, tipo_confirmado } = req.body;
+  if (!tenantId || !plano_id) return res.status(400).json({ error: 'Informe o plano desejado.' });
+
+  try {
+    const { cotacao, fatura } = await db.transaction(async () => {
+      const cotacao = await cotarTroca(tenantId, plano_id, ciclo, momento);
+      await validarCapacidade(tenantId, cotacao.destino);
+      if ((valor_confirmado_centavos !== undefined && valor_confirmado_centavos !== cotacao.valor) ||
+          (inicio_confirmado !== undefined && inicio_confirmado !== cotacao.inicio) ||
+          (tipo_confirmado !== undefined && tipo_confirmado !== cotacao.tipo)) {
+        throw httpError(409, 'O valor ou a vigência da troca mudou. Consulte os planos e confirme novamente.');
+      }
+      if (cotacao.arena.plano_agendado_id) {
+        if (cotacao.tipo === 'agendada' && cotacao.destino.id === cotacao.arena.plano_agendado_id &&
+            cotacao.ciclo === cotacao.arena.plano_agendado_ciclo &&
+            cotacao.inicio === cotacao.arena.plano_agendado_inicio &&
+            cotacao.valor === cotacao.arena.plano_agendado_valor) return { cotacao };
+        throw httpError(409, 'Cancele a troca agendada antes de solicitar outra alteração.');
+      }
+      if (cotacao.tipo === 'agendada') {
+        await db.runAsync(`UPDATE Arenas SET plano_agendado_id=?, plano_agendado_ciclo=?,
+          plano_agendado_inicio=?, plano_agendado_valor=? WHERE id=?`,
+        [cotacao.destino.id, cotacao.ciclo, cotacao.inicio, cotacao.valor, tenantId]);
+        return { cotacao };
+      }
+      if (cotacao.existente) return { cotacao, fatura: cotacao.existente };
+      if (cotacao.tipo === 'proporcional' && cotacao.valor === 0) {
+        await db.runAsync('UPDATE Arenas SET plano_id=? WHERE id=?', [cotacao.destino.id, tenantId]);
+        return { cotacao };
+      }
+      const descricao = cotacao.tipo === 'proporcional'
+        ? `Upgrade para ${cotacao.destino.nome} (diferença proporcional)`
+        : `Assinatura Plano ${cotacao.destino.nome} (${cotacao.ciclo === 'anual' ? 'Anual - 12 meses' : 'Mensal'})`;
+      const result = await db.runAsync(`INSERT INTO FaturasSaaS
+        (tenant_id,plano_id,valor,ciclo,descricao,data_vencimento,periodo_fim,ajuste_plano,ajuste_valido_ate,status)
+        VALUES (?,?,?,?,?,?,?,?,?,'Pendente')`, [tenantId, cotacao.destino.id, cotacao.valor, cotacao.ciclo,
+        descricao, cotacao.inicio, cotacao.fim, cotacao.tipo === 'integral' ? null : cotacao.tipo,
+        cotacao.tipo === 'integral' ? null : cotacao.cobertura]);
+      await db.runAsync('UPDATE Arenas SET fatura_plano_pendente_id=? WHERE id=?', [result.lastID, tenantId]);
+      return { cotacao, fatura: { id: result.lastID, descricao } };
+    });
+
+    const pix = fatura ? await gerarPixComFatura(fatura.id) : undefined;
+    logAuditEvent(req.user.id, 'SaaS: Solicitação de Troca de Plano',
+      `Arena #${tenantId}: ${cotacao.destino.nome}, ${cotacao.ciclo}, ${cotacao.tipo}, início ${cotacao.inicio}.`,
+      req.headers['x-forwarded-for'] || req.ip);
+    res.json({ ...resumoTroca(cotacao), valor: cotacao.valor / 100,
+      fatura_id: fatura?.id, descricao: fatura?.descricao, pix });
+  } catch (err) {
+    logger.error('[Solicitar Troca de Plano Error]', err);
+    res.status(err.status || 400).json({ ...require('../utils/paymentProviderError').paymentErrorBody(err, 'Erro ao processar a troca de plano.'), fatura_id: err.fatura_id });
+  }
+});
+
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 7.1 POST /api/tenant/assinatura/adiantar-fatura
@@ -582,7 +571,7 @@ router.post('/adiantar-fatura', async (req, res) => {
   try {
     const { arena, planoNome, ciclo, valorFinal, faturaId, dataVencimento, descricaoFinal } = await db.transaction(async () => {
       const arena = await db.getAsync(`
-        SELECT a.id, a.nome, a.plano_id, a.dia_vencimento, a.ciclo_cobranca, a.trial_expira_em,
+        SELECT a.*,
                p.id as plano_id_real, p.nome as plano_nome, p.valor_mensal, p.valor_anual
         FROM Arenas a
         JOIN PlanosSaaS p ON a.plano_id = p.id
@@ -591,6 +580,16 @@ router.post('/adiantar-fatura', async (req, res) => {
 
       if (!arena) {
         throw require('../utils/security').httpError(404, 'Arena ou plano não encontrado.');
+      }
+
+      if (arena.assinatura_encerra_em) throw httpError(409, 'A renovação está cancelada. Consulte as faturas já emitidas.');
+
+      if (arena.plano_agendado_id) {
+        const { fatura } = await emitirFaturaAgendada(arena);
+        if (fatura.status === 'Paga') throw httpError(409, 'A primeira mensalidade do plano agendado já está paga.');
+        const plano = await db.getAsync('SELECT nome FROM PlanosSaaS WHERE id=?', [arena.plano_agendado_id]);
+        return { arena, planoNome: plano.nome, ciclo: fatura.ciclo, valorFinal: fatura.valor, faturaId: fatura.id,
+          dataVencimento: fatura.data_vencimento, descricaoFinal: fatura.descricao };
       }
 
       let ciclo = arena.ciclo_cobranca || 'mensal';
@@ -631,7 +630,8 @@ router.post('/adiantar-fatura', async (req, res) => {
           SELECT data_vencimento, ciclo, periodo_fim
           FROM FaturasSaaS
           WHERE tenant_id = ? AND status IN ('Paga', 'Pendente', 'Atrasada')
-          ORDER BY data_vencimento DESC, id DESC
+            AND ajuste_plano IS NOT 'proporcional' AND cobertura_substituida_em IS NULL
+          ORDER BY periodo_fim DESC, data_vencimento DESC, id DESC
           LIMIT 1
         `, [tenantId]);
 

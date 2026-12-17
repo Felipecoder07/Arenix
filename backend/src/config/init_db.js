@@ -368,7 +368,15 @@ const queueSchema = (run, get, all) => {
 
     run("ALTER TABLE Arenas ADD COLUMN ciclo_cobranca TEXT DEFAULT 'mensal'");
     run("ALTER TABLE Arenas ADD COLUMN motivo_bloqueio TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN assinatura_encerra_em DATE");
+    run("ALTER TABLE Arenas ADD COLUMN assinatura_cancelada_em TEXT");
     run("ALTER TABLE Arenas ADD COLUMN fatura_plano_pendente_id INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_id INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_ciclo TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_inicio DATE");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_valor INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_fatura_id INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_impedimento TEXT");
 
     // Migrações de FaturasSaaS — adiciona colunas de Pix para bancos existentes (idempotentes)
     // Nota: SQLite não suporta UNIQUE em ALTER TABLE ADD COLUMN; unicidade garantida pela lógica da aplicação.
@@ -379,7 +387,11 @@ const queueSchema = (run, get, all) => {
     run("ALTER TABLE FaturasSaaS ADD COLUMN ciclo TEXT DEFAULT 'mensal'");
     run("ALTER TABLE FaturasSaaS ADD COLUMN descricao TEXT");
     run("ALTER TABLE FaturasSaaS ADD COLUMN periodo_fim DATE");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN ajuste_plano TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN ajuste_valido_ate DATE");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN cobertura_substituida_em DATE");
     run("ALTER TABLE FaturasSaaS ADD COLUMN gateway_estornado_ref TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN cancelada_por_encerramento INTEGER NOT NULL DEFAULT 0");
     
     // Tabelas para fluxo OAuth Seguro
     run(`

@@ -1,7 +1,18 @@
+const { createHmac, randomBytes } = require('node:crypto');
 const rateLimit = require('express-rate-limit');
 const { ipKeyGenerator } = require('express-rate-limit');
 
 const isTest = () => process.env.NODE_ENV === 'test';
+const authKeySecret = randomBytes(32);
+
+function authEmail(req) {
+  const email = req.body?.email;
+  return typeof email === 'string' && email.length <= 254 ? email.trim().toLowerCase() : '';
+}
+
+const skipWithoutAuthEmail = req => isTest() || !authEmail(req);
+const authEmailKey = req => createHmac('sha256', authKeySecret).update(authEmail(req)).digest('hex');
+const authIpKey = req => ipKeyGenerator(req.ip);
 
 // Gera chave única por Tenant/Conta para não punir IPs compartilhados (NAT)
 const tenantKeyGenerator = (req) => {
@@ -14,14 +25,46 @@ const tenantKeyGenerator = (req) => {
   return ipSafe;
 };
 
-// Bloqueio de IP após 10 tentativas de login falhas consecutivas em 5 minutos
-const loginLimiter = rateLimit({
+const loginMessage = { error: 'Muitas tentativas de login. Aguarde antes de tentar novamente.' };
+const loginIpLimiter = rateLimit({
   windowMs: 5 * 60 * 1000,
-  max: 10,
-  message: { error: 'Muitas tentativas de login. Tente novamente em 5 minutos.' },
-  skipSuccessfulRequests: true,
+  limit: 60,
+  message: loginMessage,
+  standardHeaders: true,
+  legacyHeaders: false,
   skip: isTest,
-  keyGenerator: tenantKeyGenerator
+  keyGenerator: authIpKey
+});
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  message: loginMessage,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  skip: skipWithoutAuthEmail,
+  keyGenerator: authEmailKey
+});
+
+const athleteRecoveryMessage = { error: 'Muitas solicitações de recuperação. Aguarde antes de tentar novamente.' };
+const athleteRecoveryIpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  message: athleteRecoveryMessage,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: isTest,
+  keyGenerator: authIpKey
+});
+const athleteRecoveryEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 3,
+  message: athleteRecoveryMessage,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: skipWithoutAuthEmail,
+  keyGenerator: authEmailKey
 });
 
 // Limite para consultas públicas gerais (DDoS Protection: max 100 requisições/min por IP)
@@ -79,6 +122,9 @@ module.exports = {
   globalLimiter, 
   recoveryLimiter,
   loginLimiter,
+  loginIpLimiter,
+  athleteRecoveryIpLimiter,
+  athleteRecoveryEmailLimiter,
   publicApiLimiter,
   publicAuthLimiter,
   publicBookingLimiter,
