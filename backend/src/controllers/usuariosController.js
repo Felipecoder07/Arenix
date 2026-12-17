@@ -139,7 +139,10 @@ const editarUsuario = async (req, res) => {
 
 
 
-    const result = await managedWrite(req.user, id, perfil, async () => {
+    const result = await managedWrite(req.user, id, perfil, async (currentTarget) => {
+      if (perfil !== currentTarget.perfil && await db.getAsync('SELECT 1 FROM ResponsaveisCadastroArena WHERE usuario_id=? AND arena_id=?', [id, req.user.tenant_id])) {
+        throw require('../utils/security').httpError(409, 'Transfira a titularidade antes de alterar o perfil do titular.');
+      }
       const updated = await db.runAsync(sql, params);
       await revokeUser(id);
       return updated;
@@ -148,7 +151,7 @@ const editarUsuario = async (req, res) => {
       return res.status(404).json({ error: 'Usuário não encontrado.' });
     }
 
-    logAuditEvent(admin_id, 'Edição de Usuário', `Editou os dados do usuário ID ${id} (${email})`, ip);
+    logAuditEvent(admin_id, 'Edição de Usuário', `Editou os dados do usuário ID ${id}`, ip);
     res.json({ message: 'Usuário atualizado com sucesso.' });
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: require('../utils/security').publicError(error) });
@@ -180,16 +183,25 @@ const excluirUsuario = async (req, res) => {
     }
 
     const result = await managedWrite(req.user, id, null, async () => {
-      await revokeUser(id);
-      return db.runAsync(`DELETE FROM Usuarios WHERE id = ? AND tenant_id = ?`, [id, req.user.tenant_id]);
+      const tenant = req.user.tenant_id;
+      const ownership = await db.getAsync('SELECT 1 FROM ResponsaveisCadastroArena WHERE usuario_id=? AND arena_id=?', [id,tenant]);
+      if (ownership) throw require('../utils/security').httpError(409, 'Transfira a titularidade antes de remover o acesso.');
+      await db.runAsync('UPDATE AuthSessions SET revoked=1 WHERE usuario_id=? AND tenant_id=?', [id,tenant]);
+      await db.runAsync('DELETE FROM SessoesAtivas WHERE usuario_id=? AND tenant_id=?', [id,tenant]);
+      await db.runAsync('DELETE FROM ConvitesAtivacao WHERE usuario_id=? AND arena_id=?', [id,tenant]);
+      await db.runAsync("UPDATE RecoveryChallenges SET used=1 WHERE usuario_id=? AND purpose='activation'", [id]);
+      await db.runAsync("UPDATE ArenaOwnershipTransfers SET estado='cancelada' WHERE tenant_id=? AND destinatario_id=? AND estado='pendente'", [tenant,id]);
+      await db.runAsync('UPDATE OAuthStates SET usado=1 WHERE tenant_id=? AND usuario_id=?', [tenant,id]);
+      const removed = await db.runAsync('UPDATE Usuarios SET tenant_id=NULL WHERE id=? AND tenant_id=?', [id,tenant]);
+      if (removed.changes) await require('../utils/auditLogger').logArenaAuditEvent(tenant, admin_id, 'Acesso à arena removido', `Usuário ID ${id}`, ip);
+      return removed;
     });
     
     if (result.changes === 0) {
       return res.status(404).json({ error: 'Usuário não encontrado.' });
     }
 
-    logAuditEvent(admin_id, 'Exclusão de Usuário', `Excluiu o usuário ID ${id}`, ip);
-    res.json({ message: 'Usuário excluído com sucesso.' });
+    res.json({ message: 'Acesso à arena removido com sucesso.' });
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: require('../utils/security').publicError(error) });
     logger.error(error);

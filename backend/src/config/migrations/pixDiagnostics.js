@@ -2,7 +2,7 @@
 async function migratePixDiagnostics(db) {
   const columns = await db.allAsync('PRAGMA table_info(PaymentIntents)');
   for (const [name, type] of Object.entries({
-    diagnostic_json: 'TEXT', receiver_id: 'TEXT', credential_fingerprint: 'TEXT',
+    diagnostic_json: 'TEXT', receiver_id: 'TEXT', credential_fingerprint: 'TEXT', provider: 'TEXT',
     request_encrypted: 'TEXT', request_hash: 'TEXT', expires_at: 'TEXT',
     reconcile_count: 'INTEGER NOT NULL DEFAULT 0', last_reconciled: 'INTEGER', next_reconcile: 'INTEGER',
   })) {
@@ -12,10 +12,17 @@ async function migratePixDiagnostics(db) {
     id TEXT PRIMARY KEY, invoice_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
     amount_cents INTEGER NOT NULL, receiver_id TEXT, credential_fingerprint TEXT,
     state TEXT NOT NULL DEFAULT 'creating', gateway_ref TEXT, response_json TEXT,
-    diagnostic_json TEXT, request_encrypted TEXT, request_hash TEXT,
+    diagnostic_json TEXT, provider_status TEXT, request_encrypted TEXT, request_hash TEXT,
     created INTEGER NOT NULL, updated INTEGER NOT NULL, legacy INTEGER NOT NULL DEFAULT 0,
     reconcile_count INTEGER NOT NULL DEFAULT 0, last_reconciled INTEGER, next_reconcile INTEGER
   )`);
+  const saasColumns = await db.allAsync('PRAGMA table_info(SaasPixAttempts)');
+  if (!saasColumns.some(column => column.name === 'provider_status')) {
+    await db.runAsync('ALTER TABLE SaasPixAttempts ADD COLUMN provider_status TEXT');
+  }
+  if (!saasColumns.some(column => column.name === 'provider')) {
+    await db.runAsync('ALTER TABLE SaasPixAttempts ADD COLUMN provider TEXT');
+  }
   await db.runAsync(`CREATE UNIQUE INDEX IF NOT EXISTS one_open_saas_pix ON SaasPixAttempts(invoice_id)
     WHERE state IN ('creating','pending','unknown','paid')`);
   // Retain knowledge of invoices that may have been submitted using the old key.

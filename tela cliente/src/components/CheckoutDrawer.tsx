@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useRef } from 'react';
 import { X, ArrowRight, User, Phone, CreditCard, Check, Clock } from 'lucide-react';
 import type { Slot, Court } from '../types';
 import { brl, maskPhone, maskCPF, formatLongDate } from '../lib/format';
@@ -38,6 +38,34 @@ export default function CheckoutDrawer({
   const [translateY, setTranslateY] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const touchStartY = useRef(0);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const visible = open && slots.length > 0 && Boolean(court);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!visible || !dialog) return;
+    dialog.showModal();
+    closeButtonRef.current?.focus({ preventScroll: true });
+    return () => dialog.close();
+  }, [visible]);
+
+  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDialogElement>) => {
+    if (event.key !== 'Tab' || event.defaultPrevented) return;
+    const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+      'button, input, select, textarea, a[href], iframe, [tabindex]',
+    )).filter(control => control.tabIndex >= 0 && !control.matches(':disabled')
+      && control.getClientRects().length > 0 && getComputedStyle(control).visibility === 'visible');
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (event.shiftKey && event.target === first && last) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && event.target === last && first) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
 
   const handleTouchStart = (e: React.TouchEvent) => {
     touchStartY.current = e.touches[0].clientY;
@@ -62,14 +90,14 @@ export default function CheckoutDrawer({
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     document.documentElement.style.overflow = 'hidden';
     document.body.style.overflow = 'hidden';
     return () => {
       document.documentElement.style.overflow = '';
       document.body.style.overflow = '';
     };
-  }, [open]);
+  }, [visible]);
 
   useEffect(() => {
     if (open) {
@@ -119,12 +147,21 @@ export default function CheckoutDrawer({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col justify-end">
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="checkout-drawer-title"
+      aria-modal="true"
+      onCancel={event => {
+        event.preventDefault();
+        onClose();
+      }}
+      onKeyDown={handleDialogKeyDown}
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none border-0 bg-transparent p-0 open:flex flex-col justify-end backdrop:bg-transparent"
+    >
       <div
         className="absolute inset-0 bg-charcoal/40 animate-fadeIn"
         role="presentation"
         onClick={onClose}
-        onKeyDown={(e) => { if (e.key === 'Escape' || e.key === 'Enter') onClose(); }}
       />
       <div
         style={{
@@ -137,11 +174,17 @@ export default function CheckoutDrawer({
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
-          className="sticky top-0 z-20 bg-card border-b border-edge/40 flex items-center justify-between px-5 pt-3 pb-3 shrink-0 cursor-grab active:cursor-grabbing select-none"
+          onTouchCancel={() => {
+            setIsDragging(false);
+            setTranslateY(0);
+          }}
+          className="sticky top-0 z-20 bg-card border-b border-edge/40 flex items-center justify-between px-5 pt-3 pb-3 shrink-0 cursor-grab active:cursor-grabbing select-none touch-none"
         >
           <div className="w-10 h-1.5 rounded-full bg-edge/80 mx-auto absolute left-1/2 -translate-x-1/2 top-2.5" />
-          <h2 className="text-base font-bold text-charcoal mt-2">Confirmar Reserva ({slots.length} {slots.length === 1 ? 'horário' : 'horários'})</h2>
+          <h2 id="checkout-drawer-title" className="text-base font-bold text-charcoal mt-2">Confirmar Reserva ({slots.length} {slots.length === 1 ? 'horário' : 'horários'})</h2>
           <button
+            ref={closeButtonRef}
+            type="button"
             onClick={onClose}
             className="tap -mr-2 flex items-center justify-center rounded-full text-muted active:bg-surface mt-2"
             aria-label="Fechar"
@@ -261,7 +304,7 @@ export default function CheckoutDrawer({
           </p>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
 

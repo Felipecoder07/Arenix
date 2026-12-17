@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { MasterFinanceiro } from '../src/screens/MasterFinanceiro';
 import { formatDate } from '../src/data/mock';
@@ -38,4 +38,81 @@ test('falha ao carregar política não apresenta prazo inventado', async () => {
   render(<MasterFinanceiro />);
   await waitFor(() => expect(screen.queryByText('Carregando faturas...')).not.toBeInTheDocument());
   expect(screen.getByText(/Prazo de bloqueio indisponível/)).toBeInTheDocument();
+});
+
+test('Financeiro mantém a tela utilizável e recupera faturas após erro HTTP 500', async () => {
+  let invoiceRequests = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    switch (String(input)) {
+      case '/api/saas/faturas':
+        invoiceRequests++;
+        if (invoiceRequests === 1) return { ok: false, status: 500, json: async () => ({ error: 'Erro interno' }) };
+        return { ok: true, json: async () => [
+          { id: 17, arena_nome: 'Arena recuperada', plano_nome: 'Pro', valor: 100, status: 'Pendente', data_vencimento: '2030-01-10' },
+        ] };
+      case '/api/saas/configuracoes':
+        return { ok: true, json: async () => ({ dias_tolerancia_bloqueio: 2, data_faturamento: '2030-01-10' }) };
+      case '/api/saas/metrics':
+        return { ok: true, json: async () => ({ totalReceitaSaaS: 100 }) };
+      default:
+        return { ok: true, json: async () => [] };
+    }
+  }));
+
+  render(<MasterFinanceiro />);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Não foi possível atualizar faturas.');
+  expect(screen.getByText('mais de 2 dias')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Tentar novamente' }));
+
+  expect(await screen.findByText('Arena recuperada')).toBeInTheDocument();
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(invoiceRequests).toBe(2);
+});
+
+test('aplica desconto no rascunho, preserva preço ao cancelar e salva somente preços', async () => {
+  let plan = { id: 2, nome: 'Pro', valor_mensal: 79.99, valor_anual: 69.99, max_quadras: 5, max_usuarios: 10 };
+  const save = vi.fn((body: string) => { plan = { ...plan, ...JSON.parse(body) }; });
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === 'PUT') save(String(init.body));
+    const body = url.endsWith('/planos') ? [plan]
+      : url.endsWith('/configuracoes') ? { dias_tolerancia_bloqueio: 2, data_faturamento: '2030-01-10' }
+      : url.endsWith('/metrics') ? { totalReceitaSaaS: 100 } : [];
+    return Response.json(body);
+  }));
+  render(<MasterFinanceiro />);
+  const openEditor = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Editar' }));
+    return within(screen.getByRole('dialog'));
+  };
+  let editor = await openEditor();
+  const discount = () => editor.getByRole('textbox', { name: 'Calcular pelo desconto (%)' });
+  const annual = () => editor.getByRole('textbox', { name: 'Valor por mês no plano anual (R$)' });
+  const apply = () => fireEvent.click(editor.getByRole('button', { name: 'Aplicar desconto' }));
+  fireEvent.change(discount(), { target: { value: '100' } });
+  apply();
+  expect(editor.getByRole('alert')).toBeVisible();
+  expect(annual()).toHaveValue('69,99');
+  fireEvent.change(discount(), { target: { value: '20' } });
+  apply();
+  expect(annual()).toHaveValue('63,99');
+  expect(editor.getByText(/767,88/)).toBeVisible();
+  expect(editor.getByText(/192,00.*20%/)).toBeVisible();
+  fireEvent.click(editor.getByRole('button', { name: 'Cancelar' }));
+  expect(save).not.toHaveBeenCalled();
+
+  editor = await openEditor();
+  expect(annual()).toHaveValue('69,99');
+  fireEvent.change(discount(), { target: { value: '12,5' } });
+  apply();
+  expect(annual()).toHaveValue('69,99');
+  fireEvent.change(annual(), { target: { value: '63,99' } });
+  fireEvent.change(editor.getByRole('textbox', { name: 'Preço mensal (R$)' }), { target: { value: '89,99' } });
+  expect(annual()).toHaveValue('63,99');
+  expect(editor.getByText(/312,00.*28,8%/)).toBeVisible();
+  fireEvent.click(editor.getByRole('button', { name: 'Salvar' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  expect(JSON.parse(save.mock.calls[0][0])).toEqual({
+    nome: 'Pro', valor_mensal: 89.99, valor_anual: 63.99, max_quadras: 5, max_usuarios: 10,
+  });
 });

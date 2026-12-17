@@ -6,7 +6,7 @@ async function hasInFlight(reservation) {
   if(await db.getAsync("SELECT 1 FROM PaymentIntents WHERE tenant_id=? AND scope=? AND state IN ('creating','pending','unknown')",[reservation.tenant_id,scope])) return true;
   return Boolean(await db.getAsync("SELECT 1 FROM TransacoesGateway t JOIN Reservas r ON r.id=t.reserva_id WHERE r.tenant_id=? AND (r.id=? OR (? IS NOT NULL AND r.grupo_id=?)) AND t.status NOT IN ('Pago','Aprovado','Estornado','Chargeback','Cancelado','Rejeitado','Expirado')",[reservation.tenant_id,reservation.id,reservation.grupo_id,reservation.grupo_id]));
 }
-async function requestCancellation(ids,{tenantId,authorize,reason='Cancelamento',reasonId=null,observations=null,onlyUnpaid=false}={}) {
+async function requestCancellation(ids,{tenantId,authorize,reason='Cancelamento',reasonId=null,observations=null,onlyUnpaid=false,onlySelected=false}={}) {
   await ensureSecuritySchema(db);
   if(!Array.isArray(ids)||!ids.length||ids.length>24||ids.some(id=>!Number.isSafeInteger(Number(id))||Number(id)<=0)) throw httpError(400,'Reservas inválidas.');
   return db.transaction(async()=>{
@@ -14,7 +14,7 @@ async function requestCancellation(ids,{tenantId,authorize,reason='Cancelamento'
     for(const id of ids) {
       const row=await db.getAsync('SELECT * FROM Reservas WHERE id=? AND tenant_id=?',[id,tenantId]);
       if(!row || (authorize && !await authorize(row))) throw httpError(404,'Reserva não encontrada.');
-      for(const member of await require('./paymentLedgerService').scopeReservations(row)) {
+      for(const member of onlySelected ? [row] : await require('./paymentLedgerService').scopeReservations(row)) {
         if(authorize && !await authorize(member)) throw httpError(404,'Reserva não encontrada.');
         rows.set(member.id,member);
       }

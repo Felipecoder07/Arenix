@@ -1,39 +1,47 @@
-const path = require("node:path");
-const fs = require("node:fs");
+const logger = require('./utils/safeLogger').forModule('server_startup');
 require('dotenv').config();
 require('./config/envValidation').validateEnvironment();
 if (process.env.NODE_ENV === 'production') process.umask(0o077);
 const app = require('./app');
+const db = require('./config/database');
 const initDb = require('./config/init_db');
-
-// Servidor Node.js do Backend Arenix SaaS - Automatic OAuth Exchange
-
-// Inicializa o banco de dados (Criação de tabelas)
-initDb();
-
+const { ensureSecuritySchema } = require('./config/securitySchema');
 const { startSaaSCron } = require('./jobs/cronSaaS');
-startSaaSCron();
-
+const privacyJournal = require('./services/privacyJournal');
+const privacy = require('./services/privacyDeletion');
 const PORT = process.env.PORT || 3000;
-
-
-// SPA Fallback - redireciona qualquer rota de página para o index.html do React
-app.use((req, res, next) => {
-  if ((req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith('/api') && !req.path.startsWith('/uploads')) {
-    if (req.path === '/athlete' || req.path.startsWith('/athlete/')) {
-      const athleteIndex = path.resolve(__dirname, '../../tela cliente/dist/index.html');
-      if (fs.existsSync(athleteIndex)) return res.sendFile(athleteIndex);
-    }
-    const indexPath = path.resolve(__dirname, '../../frontend/dist/index.html');
-    if (fs.existsSync(indexPath)) {
-      return res.sendFile(indexPath);
-    }
-  }
-  next();
-});
-
-
 const HOST = process.env.LISTEN_HOST || (process.env.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0');
-app.listen(PORT, HOST, () => {
-  console.log(`Servidor iniciado na porta ${PORT} (${HOST})`);
+app.use(require('./middlewares/spaFallback'));
+
+async function start() {
+  const release = await privacyJournal.acquireRuntime();
+  try {
+    await db.ready;
+    await initDb();
+    await ensureSecuritySchema(db);
+    await privacy.flush({ startup: true });
+    const server = await new Promise((resolve, reject) => {
+      const listener = app.listen(PORT, HOST, error => error ? reject(error) : resolve(listener));
+    });
+    try {
+      startSaaSCron();
+    } catch (error) {
+      server.close();
+      throw error;
+    }
+    console.log(`Servidor iniciado na porta ${server.address().port || PORT} (${HOST})`);
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
+start().catch(error => {
+  console.error('Falha ao iniciar o servidor Arenix.');
+  if (error instanceof privacyJournal.PrivacyRestoreError) console.error(error.message);
+  else if (['ENOENT','EACCES','SQLITE_CANTOPEN','SQLITE_BUSY'].includes(error.code)) {
+    console.error('Confira a base, a disponibilidade do registro de privacidade e se outra instância está em execução.');
+  }
+  logger.error(error);
+  process.exit(1);
 });

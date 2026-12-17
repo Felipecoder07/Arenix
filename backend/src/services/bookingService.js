@@ -3,6 +3,9 @@ const {httpError,cents}=require('../utils/security');
 const {getTodayString,getLocalTimeString}=require('../utils/dateUtils');
 const { quoteSlot } = require('../utils/bookingPrice');
 const { ensureSecuritySchema } = require('../config/securitySchema');
+const { recordActivity } = require('./arenaActivityService');
+const { agendar } = require('./bookingConfirmationEmailService');
+const receiptEmails = require('./manualPaymentReceiptEmailService');
 async function validateSlot(tenantId,item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) throw httpError(400,'Horário inválido.');
   if(!Number.isSafeInteger(Number(item.quadra_id)) || !/^\d{4}-\d{2}-\d{2}$/.test(item.data_reserva||'') || !/^([01]\d|2[0-3]):[0-5]\d$/.test(item.hora_inicio||'') || !/^([01]\d|2[0-3]):[0-5]\d$/.test(item.hora_fim||'')) throw httpError(400,'Quadra, data ou horário inválido.');
@@ -43,6 +46,7 @@ async function createBookings({tenantId,items,actor,contact,source='public'}) {
   await ensureSecuritySchema(db);
   const snapshot = source==='public' ? checkoutContact(contact) : null;
   return db.transaction(async()=>{
+    await require('./arenaClosureService').assertOpen(tenantId);
     const validated=await validateBatch(tenantId,items);
     let clientId;
     if(source==='staff') {
@@ -58,6 +62,8 @@ async function createBookings({tenantId,items,actor,contact,source='public'}) {
       clientId=(await db.runAsync("INSERT INTO Clientes(tenant_id,nome,ativo) VALUES(?,'Visitante',0)",[tenantId])).lastID;
     }
     const group=require('../utils/security').secret(), ids=[];
+    const payments = [];
+    const comprovantesAgendados = [];
     if(snapshot) await db.runAsync('INSERT INTO BookingContacts(grupo_id,tenant_id,nome,telefone,email,cpf) VALUES(?,?,?,?,?,?)',[group,tenantId,snapshot.nome,snapshot.telefone,snapshot.email,snapshot.cpf]);
     let total=0;
     for(const {item,quote} of validated) {
@@ -70,15 +76,26 @@ async function createBookings({tenantId,items,actor,contact,source='public'}) {
       }
       const inserted=await db.runAsync('INSERT INTO Reservas(tenant_id,cliente_id,quadra_id,data_reserva,hora_inicio,hora_fim,valor_total,status,status_pagamento,criado_por,grupo_id,esporte) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',[tenantId,clientId,item.quadra_id,item.data_reserva,item.hora_inicio,item.hora_fim,amount,source==='staff'?'Confirmada':'Pendente','Pendente',source==='staff'?actor.id:null,group,quote.sport]);
       ids.push(inserted.lastID);total+=amount;
+      let pagamentoId;
       if(source==='staff' && item.pagamento?.registrar) {
         const paid=item.pagamento.valor===undefined?amount:cents(item.pagamento.valor);
         if(paid>amount) throw httpError(400,'Pagamento acima do saldo.');
         const method=require('./manualPaymentService').manualMethod(item.pagamento.metodo);
-        await db.runAsync('INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por) VALUES(?,?,?,?)',[inserted.lastID,paid,method,actor.id]);
+        const payment = await db.runAsync('INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por) VALUES(?,?,?,?)',[inserted.lastID,paid,method,actor.id]);
+        if (paid > 0) {
+          pagamentoId = payment.lastID;
+          payments.push({ tenantId, reservationId: inserted.lastID, kind: 'payment', sourceKey: `manual:${payment.lastID}`, amount: paid, method });
+        }
       }
-      await require('./paymentLedgerService').recompute(inserted.lastID);
+      const saldo = await require('./paymentLedgerService').recompute(inserted.lastID);
+      if (pagamentoId && await receiptEmails.agendar(tenantId, pagamentoId, saldo.saldoDevedor)) {
+        comprovantesAgendados.push(pagamentoId);
+      }
     }
-    return {reservasCriadasIds:ids,valorTotalGeral:total,grupoId:group};
+    await recordActivity({ tenantId, reservationId: ids[0], kind: 'booking', sourceKey: group });
+    for (const payment of payments) await recordActivity(payment);
+    const confirmacaoAgendada = source === 'staff' && await agendar(tenantId, group, clientId);
+    return {reservasCriadasIds:ids,valorTotalGeral:total,grupoId:group,confirmacaoAgendada,comprovantesAgendados};
   });
 }
 module.exports={validateSlot,validateBatch,checkoutContact,createBookings};

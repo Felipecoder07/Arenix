@@ -21,11 +21,12 @@ const transporter = nodemailer.createTransport({
  * @param {string} to - Destinatário
  * @param {string} subject - Assunto
  * @param {string} htmlContent - Conteúdo HTML do e-mail
+ * @param {{deliveryStatus?: boolean}} options - Retorna o resultado do SMTP quando solicitado
  */
-const sendEmail = async (to, subject, htmlContent) => {
+const sendEmail = async (to, subject, htmlContent, { deliveryStatus = false } = {}) => {
   if (!user || !pass) {
     logger.warn('[SMTP] Credenciais de e-mail não configuradas no .env. Ignorando envio.');
-    return false;
+    return deliveryStatus ? 'falhou' : false;
   }
 
   try {
@@ -35,14 +36,17 @@ const sendEmail = async (to, subject, htmlContent) => {
       subject,
       html: htmlContent,
     });
-    const safeTo = String(to || '').replace(/[\r\n]/g, '');
-    logger.log(`[SMTP] E-mail enviado com sucesso para ${safeTo}. MessageId: ${info.messageId}`);
-    return true;
+    logger.log('[SMTP] O transporte concluiu uma tentativa de entrega.');
+    if (!deliveryStatus) return true;
+    if (info?.accepted?.length) return 'enviado';
+    if (info?.rejected?.length) return 'falhou';
+    return 'incerto';
   } catch (error) {
-    const safeTo = String(to || '').replace(/[\r\n]/g, '');
-    const safeErrMsg = String(error?.message || '').replace(/[\r\n]/g, '');
-    logger.error(`[SMTP] Erro ao enviar e-mail para ${safeTo}:`, safeErrMsg);
-    return false;
+    const code = Number(error?.responseCode);
+    logger.error('[SMTP] A tentativa de entrega retornou erro.', { responseCode: Number.isFinite(code) ? code : null });
+    if (!deliveryStatus) return false;
+    // Sem rejeição SMTP explícita, a conexão pode ter caído antes da confirmação do DATA.
+    return code >= 400 && code <= 599 ? 'falhou' : 'incerto';
   }
 };
 

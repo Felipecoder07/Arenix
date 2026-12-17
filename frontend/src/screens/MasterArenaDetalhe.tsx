@@ -1,8 +1,7 @@
-import { useCallback } from 'react';
-import type { ArenaDetails, ArenaStaff, ArenaLog, SaaSPlan, SaaSInvoice } from '../types/api';
+import type { ArenaDetails, ArenaInvitation, ArenaStaff, ArenaLog, SaaSPlan, SaaSInvoice } from '../types/api';
 import { MasterPageHeader as PageHeader } from '../components/MasterPageHeader';
 import { apiFetch as fetch } from '../utils/apiFetch';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Ban, CheckCircle, Pencil, Trash2, ShieldAlert, FileText, Wallet, Users, History, ArrowLeft } from 'lucide-react';
 import { Card, Badge, Button, ConfirmModal, Field, Input, Select, EmptyState } from '../components/ui';
@@ -17,6 +16,171 @@ const TABS: { id: Tab; label: string; icon: typeof FileText }[] = [
   { id: 'usuarios', label: 'Usuários da arena', icon: Users },
   { id: 'logs', label: 'Logs de auditoria', icon: History },
 ];
+
+const activationLabels = {
+  pendente: 'Ativação pendente', ativado: 'Conta ativada', desconhecido: 'Responsável não identificado',
+};
+const invitationLabels = {
+  enviando: 'Envio em andamento', aceito: 'Aceito pelo serviço de e-mail',
+  falhou: 'Falha no envio', incerto: 'Envio sem confirmação',
+};
+const blockReasons = {
+  manual: 'Bloqueio manual', inadimplencia: 'Inadimplência', estorno: 'Estorno',
+  cadastro: 'Ativação da assinatura', desconhecido: 'Motivo não registrado',
+};
+
+function ArenaClosureCard({ arena }: Readonly<{ arena: ArenaDetails }>) {
+  const endpoint = `/api/saas/arenas/${arena.id}`;
+  const [data, setData] = useState<{ estado: string; corte: string; titular_id: number | null; reservas: { status: string }[] } | null>(null);
+  const [adminId, setAdminId] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`${endpoint}/encerramento`);
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error);
+      setData(result);
+    } catch (failure) { setError((failure as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  async function verify() {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`${endpoint}/titular-verificado`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usuario_id: Number(adminId), senha_atual: password }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error);
+      await load();
+    } catch (failure) { setError((failure as Error).message); }
+    finally { setBusy(false); setPassword(''); }
+  }
+
+  return <Card className="mb-4 space-y-3 p-5 text-sm">
+    <h3 className="font-semibold">Encerramento da arena</h3>
+    <Button variant="secondary" disabled={busy} onClick={load}>{data ? 'Atualizar situação' : 'Consultar situação'}</Button>
+    {error && <p role="alert" className="text-red-700">{error}</p>}
+    {data && <>
+      <p>{data.estado === 'disponivel' ? 'Sem solicitação de encerramento' : `${data.estado === 'encerrada' ? 'Encerrada' : 'Em encerramento'} · ${formatDate(data.corte)}`}</p>
+      {data.estado !== 'disponivel' && <p>{data.reservas.filter(row => row.status !== 'Cancelada').length} reserva(s) aguardando resolução</p>}
+      {data.titular_id ? <p>Titular registrado: {arena.administradores.find(admin => Number(admin.id) === data.titular_id)?.name || `#${data.titular_id}`}</p> : <>
+        <Field label="Administrador com titularidade verificada">
+          <Select value={adminId} onChange={event => setAdminId(event.target.value)}>
+            <option value="">Selecione o administrador</option>
+            {arena.administradores.map(admin => <option key={admin.id} value={admin.id}>{admin.name}</option>)}
+          </Select>
+        </Field>
+        <Field label="Senha atual do Master"><Input type="password" autoComplete="current-password" value={password} onChange={event => setPassword(event.target.value)} /></Field>
+        <Button variant="secondary" onClick={verify} disabled={busy || !adminId || !password}>Registrar titular verificado</Button>
+      </>}
+    </>}
+  </Card>;
+}
+
+function ArenaInviteCard({ arenaId, invitation, onUpdate, hidden }: Readonly<{
+  arenaId: number;
+  invitation: ArenaInvitation;
+  onUpdate: (invitation: ArenaInvitation) => void;
+  hidden: boolean;
+}>) {
+  const endpoint = `/api/saas/arenas/${arenaId}`;
+  const request = useRef<AbortController | null>(null);
+  const [busy, setBusy] = useState<'sending' | 'checking' | null>(null);
+  const [needsConfirmation, setNeedsConfirmation] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function checkInvitation(signal: AbortSignal, lostResponse = false) {
+    setNeedsConfirmation(true);
+    try {
+      const response = await fetch(endpoint, { signal, cache: 'no-store' });
+      if (!response.ok) throw new Error('Consulta indisponível.');
+      const data: ArenaDetails = await response.json();
+      if (signal.aborted) return;
+      const current = data.ativacao_responsavel;
+      if (!current) throw new Error('Estado do convite indisponível.');
+      onUpdate(current);
+      const changed = current.ultimo_envio_em !== invitation.ultimo_envio_em ||
+        current.resultado_envio !== invitation.resultado_envio || current.status !== invitation.status;
+      setNeedsConfirmation(lostResponse && !changed);
+    } catch {
+      if (!signal.aborted) setError(previous => previous || 'Não foi possível consultar o estado do convite.');
+    }
+  }
+
+  async function run(action: 'sending' | 'checking') {
+    if (request.current || (action === 'sending' && (!invitation.pode_reenviar || needsConfirmation))) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    setBusy(action);
+    setError('');
+    try {
+      if (action === 'checking') {
+        await checkInvitation(signal);
+        return;
+      }
+      const response = await fetch(`${endpoint}/convite/reenvio`, { method: 'POST', signal });
+      const data = await response.json().catch(() => ({}));
+      if (signal.aborted) return;
+      if (data.ativacao_responsavel) {
+        onUpdate(data.ativacao_responsavel);
+      } else if (response.ok) {
+        throw new Error('Resultado do envio indisponível.');
+      }
+      if (!response.ok) setError(data.error || 'Não foi possível reenviar o convite.');
+      if (response.status === 409 || (response.status >= 500 && !data.ativacao_responsavel)) {
+        await checkInvitation(signal, response.status !== 409);
+      }
+    } catch {
+      if (signal.aborted) return;
+      setError('Não foi possível confirmar o envio. Consulte o estado do convite antes de tentar novamente.');
+      await checkInvitation(signal, true);
+    } finally {
+      request.current = null;
+      if (!signal.aborted) setBusy(null);
+    }
+  }
+
+  const showCheck = needsConfirmation || invitation.resultado_envio === 'enviando';
+  const resultLabel = busy === 'sending' ? invitationLabels.enviando
+    : needsConfirmation ? invitationLabels.incerto
+    : invitation.resultado_envio && invitationLabels[invitation.resultado_envio];
+
+  return <section aria-label="Ativação do responsável" hidden={hidden}>
+    <Card className="p-5 mb-4 max-w-2xl">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="font-semibold text-sm">Ativação do responsável</h3>
+          <div className="mt-2" aria-live="polite">
+            <Badge status={invitation.status === 'ativado' ? 'success' : 'neutral'}>{activationLabels[invitation.status]}</Badge>
+            {invitation.ultimo_envio_em !== null && (
+              <p className="mt-2 text-sm text-muted">Última tentativa em {formatDateTime(new Date(invitation.ultimo_envio_em).toISOString())}</p>
+            )}
+            {resultLabel && <p className="text-sm text-muted">{resultLabel}</p>}
+          </div>
+        </div>
+        {showCheck ? (
+          <Button variant="secondary" disabled={busy !== null} onClick={() => void run('checking')}>
+            {busy === 'checking' ? 'Consultando…' : 'Consultar estado do convite'}
+          </Button>
+        ) : invitation.pode_reenviar && (
+          <Button variant="secondary" disabled={busy !== null} onClick={() => void run('sending')}>
+            {busy === 'sending' ? 'Enviando…' : 'Reenviar convite'}
+          </Button>
+        )}
+      </div>
+      {error && <p role="alert" className="mt-2 text-sm text-danger">{error}</p>}
+    </Card>
+  </section>;
+}
 
 interface ArenaTabDadosProps {
   arena: ArenaDetails;
@@ -153,7 +317,7 @@ const ArenaTabUsuarios: React.FC<ArenaTabUsuariosProps> = ({ usuarios }) => {
               <th className="px-5 py-3 font-medium">E-mail</th>
               <th className="px-5 py-3 font-medium">Perfil</th>
               <th className="px-5 py-3 font-medium">Status</th>
-              <th className="px-5 py-3 font-medium">Último acesso</th>
+              <th className="px-5 py-3 font-medium">Último login</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border-passive">
@@ -163,7 +327,7 @@ const ArenaTabUsuarios: React.FC<ArenaTabUsuariosProps> = ({ usuarios }) => {
                 <td className="px-5 py-3 text-muted">{u.email}</td>
                 <td className="px-5 py-3"><span className="capitalize">{u.role}</span></td>
                 <td className="px-5 py-3"><Badge status={u.status}>{u.status === 'ativa' ? 'Ativo' : 'Bloqueado'}</Badge></td>
-                <td className="px-5 py-3 text-muted">{relativeTime(u.lastAccess)}</td>
+                <td className="px-5 py-3 text-muted">{u.lastAccess ? relativeTime(u.lastAccess) : 'Sem registro'}</td>
               </tr>
             ))}
           </tbody>
@@ -199,14 +363,39 @@ const ArenaTabLogs: React.FC<ArenaTabLogsProps> = ({ logs }) => {
   );
 };
 
+function ArenaDetailNotice({ title, onBack, onRetry }: Readonly<{
+  title: string;
+  onBack: () => void;
+  onRetry?: () => void;
+}>) {
+  return (
+    <div className="p-8 text-center" role="alert">
+      <ShieldAlert size={48} className="mx-auto text-danger mb-4" />
+      <h2 className="text-lg font-semibold mb-4">{title}</h2>
+      <div className="flex flex-wrap justify-center gap-2">
+        <Button onClick={onBack}><ArrowLeft size={14} /> Voltar para arenas</Button>
+        {onRetry && <Button onClick={onRetry}>Tentar novamente</Button>}
+      </div>
+    </div>
+  );
+}
+
 export function MasterArenaDetalhe({ onNavigate }: Readonly<Props>) {
   const [searchParams] = useSearchParams();
-  const arenaId = searchParams.get('id');
+  const ids = searchParams.getAll('id');
+  const arenaId = ids.length === 1 && /^\d+$/.test(ids[0]) ? Number(ids[0]) : 0;
+  if (!Number.isSafeInteger(arenaId) || arenaId <= 0) {
+    return <ArenaDetailNotice title="Link de arena inválido" onBack={() => onNavigate('arenas')} />;
+  }
+  return <ArenaDetail key={arenaId} arenaId={arenaId} onNavigate={onNavigate} />;
+}
 
+function ArenaDetail({ arenaId, onNavigate }: Readonly<Props & { arenaId: number }>) {
   const [arena, setArena] = useState<ArenaDetails | null>(null);
   const [faturas, setFaturas] = useState<SaaSInvoice[]>([]);
   const [planosSaaS, setPlanosSaaS] = useState<SaaSPlan[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'not-found' | 'error'>('loading');
+  const [reload, setReload] = useState(0);
   const [tab, setTab] = useState<Tab>('dados');
   const [blockOpen, setBlockOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -220,63 +409,60 @@ export function MasterArenaDetalhe({ onNavigate }: Readonly<Props>) {
   const [planoId, setPlanoId] = useState<number>(1);
   const [diaVencimento, setDiaVencimento] = useState<number>(10);
 
-  const fetchArenaDetails = useCallback(async () => {
-    if (!arenaId) return;
-    try {
-      setLoading(true);
-      const headers = {};
-
-      // 1. Fetch Arena Details & SaaS Plans
-      const [resArena, resPlanos] = await Promise.all([
-        fetch(`/api/saas/arenas/${arenaId}`, { headers }),
-        fetch(`/api/saas/planos`, { headers })
-      ]);
-
-      if (!resArena.ok) throw new Error('Falha ao buscar arena');
-      const data = await resArena.json();
-      setArena(data);
-
-      if (resPlanos.ok) {
-        const dataPlanos = await resPlanos.json();
-        setPlanosSaaS(dataPlanos);
-      }
-
-      // Initialize form fields
-      setNome(data.nome || '');
-      setEmail(data.email || '');
-      setTelefone(data.telefone || '');
-      setEndereco(data.endereco || '');
-      setPlanoId(data.plano_id || 1);
-      setDiaVencimento(data.dia_vencimento || 10);
-
-      // 2. Fetch Arena Invoices
-      const resFat = await fetch(`/api/saas/arenas/${arenaId}/faturas`, { headers });
-      if (resFat.ok) {
-        const dataFat = await resFat.json();
-        setFaturas(dataFat);
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  }, [arenaId] );
+  const fetchArenaDetails = () => {
+    setLoadState('loading');
+    setReload(attempt => attempt + 1);
+  };
 
   useEffect(() => {
-    fetchArenaDetails();
-  }, [arenaId, fetchArenaDetails]);
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function loadArena() {
+      try {
+        const resArena = await fetch(`/api/saas/arenas/${arenaId}`, { signal });
+        if (signal.aborted) return;
+        if (resArena.status === 404) {
+          setLoadState('not-found');
+          return;
+        }
+        if (!resArena.ok) throw new Error('Falha ao buscar arena');
+        const [resPlanos, resFaturas] = await Promise.all([
+          fetch('/api/saas/planos', { signal }),
+          fetch(`/api/saas/arenas/${arenaId}/faturas`, { signal }),
+        ]);
+        if (!resPlanos.ok || !resFaturas.ok) throw new Error('Falha ao carregar dados da arena');
+        const [data, planos, invoices] = await Promise.all([resArena.json(), resPlanos.json(), resFaturas.json()]);
+        if (signal.aborted) return;
+        setArena(data);
+        setPlanosSaaS(planos);
+        setFaturas(invoices);
+        setNome(data.nome || '');
+        setEmail(data.email || '');
+        setTelefone(data.telefone || '');
+        setEndereco(data.endereco || '');
+        setPlanoId(data.plano_id || 1);
+        setDiaVencimento(data.dia_vencimento || 10);
+        setLoadState('ready');
+      } catch {
+        if (!signal.aborted) setLoadState('error');
+      }
+    }
+    void loadArena();
+    return () => controller.abort();
+  }, [arenaId, reload]);
 
-  if (loading) {
-    return <div className="p-8 text-center text-charcoal animate-pulse">Carregando detalhes da arena...</div>;
+  if (loadState === 'loading') {
+    return <div role="status" className="p-8 text-center text-charcoal animate-pulse">Carregando detalhes da arena...</div>;
   }
 
-  if (!arena) {
+  if (loadState === 'not-found') {
+    return <ArenaDetailNotice title="Arena não encontrada" onBack={() => onNavigate('arenas')} />;
+  }
+
+  if (loadState === 'error' || !arena) {
     return (
-      <div className="p-8 text-center">
-        <ShieldAlert size={48} className="mx-auto text-danger mb-4" />
-        <h2 className="text-lg font-semibold mb-2">Arena não encontrada</h2>
-        <Button onClick={() => onNavigate('arenas')}><ArrowLeft size={14} /> Voltar para arenas</Button>
-      </div>
+      <ArenaDetailNotice title="Não foi possível carregar os detalhes da arena"
+        onBack={() => onNavigate('arenas')} onRetry={fetchArenaDetails} />
     );
   }
 
@@ -424,6 +610,24 @@ export function MasterArenaDetalhe({ onNavigate }: Readonly<Props>) {
         </div>
       </div>
 
+      {arena.bloqueio && (
+        <Card className="p-5 mb-4 max-w-2xl">
+          <h3 className="font-semibold text-sm">Motivo do bloqueio</h3>
+          <p className="mt-1 text-sm">{blockReasons[arena.bloqueio.motivo]}</p>
+          <p className="mt-1 text-xs text-muted">
+            {arena.bloqueio.registrado_em ? formatDateTime(arena.bloqueio.registrado_em) : 'Horário não registrado'}
+            {' · '}{arena.bloqueio.responsavel || 'Responsável não registrado'}
+          </p>
+          {arena.bloqueio.faturas.length > 0 && (
+            <ul className="mt-3 text-sm space-y-1">
+              {arena.bloqueio.faturas.map(fatura => (
+                <li key={fatura.id}>Fatura #{fatura.id} · {formatBRL(fatura.valor)} · {fatura.status} · vence em {formatDate(fatura.data_vencimento)}</li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      )}
+
       {/* Tabs */}
       <div className="flex gap-1 mb-4 border-b border-border-passive overflow-x-auto">
         {TABS.map((t) => {
@@ -440,6 +644,12 @@ export function MasterArenaDetalhe({ onNavigate }: Readonly<Props>) {
       </div>
 
       {/* Tab content */}
+      {arena.ativacao_responsavel && (
+        <ArenaInviteCard key={`convite-${arena.id}`} arenaId={arena.id} invitation={arena.ativacao_responsavel} hidden={tab !== 'dados'}
+          onUpdate={(invitation) => setArena((current) => current?.id === arena.id
+            ? { ...current, ativacao_responsavel: invitation } : current)} />
+      )}
+      {tab === 'dados' && <ArenaClosureCard key={`encerramento-${arena.id}`} arena={arena} />}
       {tab === 'dados' && (
         <ArenaTabDados
           arena={arena}

@@ -1,6 +1,6 @@
 const logger = require('../utils/safeLogger').forModule('bloqueioInadimplencia');
 const db = require('../config/database');
-const logAuditEvent = require('../utils/auditLogger');
+const { overdueInvoice, billingWindow } = require('../services/saasDelinquencyService');
 
 /**
  * Job de Bloqueio Automático por Inadimplência (RN-13)
@@ -9,11 +9,8 @@ const logAuditEvent = require('../utils/auditLogger');
  */
 async function executarBloqueioInadimplencia() {
   try {
-    // 1. Obter os dias de tolerância configurados no SaaS (default: 5 dias)
-    const { diasTolerancia } = await require('../services/saasCalendarService').lerPolitica();
-    const hoje = require('../utils/dateUtils').getTodayString();
-
     return await db.transaction(async () => {
+      const [diasTolerancia, hoje] = await billingWindow();
       // 2. Buscar arenas ativas com faturas vencidas além do prazo de tolerância
       const arenasInadimplentes = await db.allAsync(`
         SELECT DISTINCT a.id, a.nome, f.id as fatura_id, f.data_vencimento
@@ -21,8 +18,8 @@ async function executarBloqueioInadimplencia() {
         JOIN FaturasSaaS f ON f.tenant_id = a.id
         WHERE a.status = 1
           AND a.plano_id IS NOT NULL
-          AND f.status IN ('Pendente', 'Atrasada')
-          AND date(f.data_vencimento, '+' || ? || ' days') < date(?)
+          AND NOT EXISTS (SELECT 1 FROM ArenaClosures c WHERE c.tenant_id=a.id)
+          AND ${overdueInvoice}
       `, [diasTolerancia, hoje]);
 
       let bloqueadasCount = 0;
@@ -34,13 +31,11 @@ async function executarBloqueioInadimplencia() {
         // Atualizar status da fatura para 'Atrasada' se ainda estiver 'Pendente'
         await db.runAsync("UPDATE FaturasSaaS SET status = 'Atrasada' WHERE id = ?", [item.fatura_id]);
 
-        // Log de auditoria para o sistema
-        logAuditEvent(
-          0, // 0 indica ação do sistema/cron
-          'SaaS: Bloqueio Automático por Inadimplência',
-          `Arena '${item.nome}' (ID: ${item.id}) foi bloqueada automaticamente devido à fatura #${item.fatura_id} vencida em ${item.data_vencimento} com tolerância de ${diasTolerancia} dias.`,
-          '127.0.0.1'
-        );
+        if (changed.changes) {
+          await db.runAsync('INSERT INTO LogsAuditoria (tenant_id, evento, detalhes) VALUES (?, ?, ?)',
+            [item.id, 'SaaS: Bloqueio Automático por Inadimplência',
+              `Fatura #${item.fatura_id}, vencida em ${item.data_vencimento}. Tolerância de ${diasTolerancia} dias.`]);
+        }
 
         bloqueadasCount += changed.changes;
       }

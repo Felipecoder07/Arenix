@@ -17,7 +17,7 @@ O projeto usa SQLite. Escolha um serviço com disco persistente e configure APP_
 
 ## Verificação
 
-- Abrir /api/health, a raiz, /athlete/ e /master-login na origem publicada.
+- Abrir `/api/health`, a raiz, `/athlete/` e `/master-login` na origem publicada. Abrir também `/arena/:slug` pelo link copiado no painel e conferir a arena no portal do atleta, com os ativos em `/athlete/assets/`.
 - Validar login, logout, upload e reinício sem perda de registros.
 - Fazer backup e ensaiar restauração.
 - Homologar emissão, confirmação, repetição e estorno no ambiente autorizado do provedor antes de liberar cobranças reais.

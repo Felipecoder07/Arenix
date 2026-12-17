@@ -1,14 +1,16 @@
-import React, { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { apiFetch as fetch } from '../../utils/apiFetch';
+import React, { useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { apiFetch } from '../../utils/apiFetch';
 import { safeStorage } from '../../utils/safeStorage';
 import { errorMessage } from '../../utils/errorMessage';
+import { diasDeTrial, isTrialDays, useCommercialSignup } from '../../hooks/useCommercialSignup';
+import { cyclePrice, formatPrice, useSignupCatalog, type BillingCycle } from '../../hooks/useSignupCatalog';
 
-const DEFAULT_PLANOS = [
-  { id: 1, nome: 'Basic', max_quadras: 3, max_usuarios: 3, valor_mensal: 49.99 },
-  { id: 2, nome: 'Pro', max_quadras: 10, max_usuarios: 10, valor_mensal: 79.99 },
-  { id: 3, nome: 'Enterprise', max_quadras: 999, max_usuarios: 999, valor_mensal: 0 }
-];
+const CHECKOUT_STATUS_MESSAGES = {
+  loading: 'Verificando a disponibilidade do cadastro…',
+  closed: 'O cadastro de novas arenas está fechado no momento.',
+  error: 'Não foi possível verificar a disponibilidade do cadastro.'
+};
 
 const formatPhoneNumber = (val: string) => {
   const digits = val.replace(/\D/g, '');
@@ -31,7 +33,7 @@ const validateCheckoutForm = (formData: Record<string, string>) => {
   let errorMsg = '';
 
   Object.keys(formData).forEach((key) => {
-    if (key !== 'plano' && !formData[key].trim()) {
+    if (!formData[key].trim()) {
       newErrors[key] = true;
       hasError = true;
     }
@@ -54,9 +56,10 @@ const validateCheckoutForm = (formData: Record<string, string>) => {
 
 const performRegistrationAndLogin = async (
   formData: Record<string, string>,
-  navigate: (path: string) => void
+  navigate: (path: string) => void,
+  offer: { plano_id: number; ciclo: BillingCycle; valor_confirmado_centavos: number; trial_dias_confirmados: number }
 ) => {
-  const response = await fetch('/api/auth/register', {
+  const response = await apiFetch('/api/auth/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -68,17 +71,22 @@ const performRegistrationAndLogin = async (
       telefone: formData.resp_telefone,
       arena_cidade: formData.arena_cidade,
       arena_quadras: formData.arena_quadras,
-      plano: formData.plano
+      ...offer,
     })
   });
 
   const data = await response.json();
 
+  if (response.status === 409 && ['SIGNUP_PRICE_CHANGED', 'SIGNUP_TRIAL_CHANGED', 'SIGNUP_OFFER_UNAVAILABLE'].includes(data.code)
+      && isTrialDays(data.trial_dias)) {
+    return { trialDays: data.trial_dias, plan: data.plano as unknown };
+  }
+
   if (!response.ok) {
     throw new Error(data.error || 'Erro ao criar conta. Verifique os dados.');
   }
 
-  const loginResponse = await fetch('/api/auth/login', {
+  const loginResponse = await apiFetch('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: formData.resp_email, senha: formData.resp_senha })
@@ -93,7 +101,7 @@ const performRegistrationAndLogin = async (
     if (loginData.usuario.arena_slug) {
       safeStorage.setItem('arena_slug', loginData.usuario.arena_slug);
     }
-    navigate('/admin/dashboard');
+    navigate(loginData.usuario.arena_status === 0 ? '/admin/assinatura' : '/admin/dashboard');
   } else {
     navigate('/login');
   }
@@ -256,6 +264,7 @@ const IconArrowRight = () => (
 
 export function Checkout() {
   const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
 
   const [formData, setFormData] = useState({
     arena_nome: '',
@@ -265,35 +274,29 @@ export function Checkout() {
     resp_email: '',
     resp_telefone: '',
     resp_senha: '',
-    plano: '2'
   });
 
-  const [planosPublicos, setPlanosPublicos] = useState(DEFAULT_PLANOS);
   const [showPassword, setShowPassword] = useState(false);
   const [errors, setErrors] = useState<Record<string, boolean>>({});
   const [errorMsg, setErrorMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const { availability, retry, updateTrial } = useCommercialSignup();
+  const { catalog, retry: retryCatalog, updatePlan } = useSignupCatalog(availability.status === 'open');
+  const [offerChanged, setOfferChanged] = useState(false);
+  const requestedCycle = params.get('ciclo');
+  const cycle: BillingCycle = requestedCycle === 'anual' ? 'anual' : 'mensal';
+  const requestedPlan = params.get('plano');
+  const plans = catalog.status === 'ready' ? catalog.plans : [];
+  const hasSelection = params.has('plano') || params.has('ciclo');
+  const validLink = params.getAll('plano').length === 1 && params.getAll('ciclo').length === 1
+    && (requestedCycle === 'mensal' || requestedCycle === 'anual');
+  const selectedPlan = validLink ? plans.find(p => String(p.id) === requestedPlan && cyclePrice(p, cycle) > 0) : undefined;
 
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const planoParam = params.get('plano');
-
-    fetch('/api/auth/planos')
-      .then(res => res.json())
-      .then(data => {
-        if (Array.isArray(data) && data.length > 0) {
-          setPlanosPublicos(data);
-          if (planoParam && data.some(p => String(p.id) === planoParam || p.nome.toLowerCase() === planoParam.toLowerCase())) {
-            const found = data.find(p => String(p.id) === planoParam || p.nome.toLowerCase() === planoParam.toLowerCase());
-            setFormData(prev => ({ ...prev, plano: String(found ? found.id : planoParam) }));
-          } else {
-            const pro = data.find(p => p.nome.toLowerCase() === 'pro');
-            setFormData(prev => ({ ...prev, plano: String(pro ? pro.id : data[0].id) }));
-          }
-        }
-      })
-      .catch(err => console.error('Erro ao buscar planos públicos:', err));
-  }, []);
+  function selectOffer(plan: number, billingCycle: BillingCycle) {
+    setParams({ plano: String(plan), ciclo: billingCycle }, { replace: true });
+    setOfferChanged(false);
+    setErrorMsg('');
+  }
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const { name, value } = e.target;
@@ -315,6 +318,7 @@ export function Checkout() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (availability.status !== 'open' || !selectedPlan || isSubmitting) return;
     setErrorMsg('');
 
     const validation = validateCheckoutForm(formData);
@@ -327,7 +331,17 @@ export function Checkout() {
     setIsSubmitting(true);
 
     try {
-      await performRegistrationAndLogin(formData, navigate);
+      const updated = await performRegistrationAndLogin(formData, navigate, {
+        plano_id: selectedPlan.id,
+        ciclo: cycle,
+        valor_confirmado_centavos: cyclePrice(selectedPlan, cycle),
+        trial_dias_confirmados: availability.trialDays,
+      });
+      if (updated) {
+        updateTrial(updated.trialDays);
+        updatePlan(updated.plan);
+        setOfferChanged(true);
+      }
     } catch (err) {
       setErrorMsg(errorMessage(err) || 'Erro de conexão com o servidor.');
     } finally {
@@ -385,7 +399,10 @@ export function Checkout() {
               'Controle financeiro completo — pago, parcial e pendente',
               'Gestão de clientes e histórico de reservas',
               'Relatórios de faturamento e ocupação por quadra',
-              '14 dias gratuitos — sem cartão de crédito'
+              ...(availability.status === 'open' ? [
+                availability.trialDays > 0 ? `${diasDeTrial(availability.trialDays)} ${availability.trialDays === 1 ? 'gratuito' : 'gratuitos'} — sem cartão de crédito`
+                  : 'O primeiro pagamento libera o acesso.',
+              ] : []),
             ].map((text) => (
               <div key={text} className="flex items-center gap-3.5">
                 <div className="w-6 h-6 shrink-0 flex items-center justify-center bg-[#2D2B27] rounded-[12px] outline outline-1 outline-[#4F4D47] -outline-offset-[0.5px]">
@@ -426,13 +443,15 @@ export function Checkout() {
             <h2 className="text-[27px] leading-tight text-[#071915] font-normal tracking-[-0.6px]">
               Criar conta da Arena
             </h2>
-            <p className="text-[13px] leading-[16px] text-[#8A8177] font-normal">
-              Preencha os dados da arena e do responsável. Em 2 minutos você acessa o sistema.
-            </p>
+            {availability.status === 'open' && (
+              <p className="text-[13px] leading-[16px] text-[#8A8177] font-normal">
+                Preencha os dados da arena e do responsável. Em 2 minutos você acessa o sistema.
+              </p>
+            )}
           </div>
 
           {/* Formulário */}
-          <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-3 w-full">
+          {availability.status === 'open' ? <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-3 w-full">
             {/* SEÇÃO DADOS DA ARENA */}
             <div className="border-t border-[#E3DACE] pt-2 flex flex-col gap-2">
               <span className="text-[12px] font-extrabold text-[#071915]">Dados da Arena</span>
@@ -637,44 +656,67 @@ export function Checkout() {
             </div>
 
             {/* SEÇÃO PLANO */}
-            <div className="border-t border-[#E3DACE] pt-2 flex flex-col gap-2">
-              <span className="text-[12px] font-extrabold text-[#071915]">Plano</span>
+            <div role="radiogroup" aria-labelledby="checkout-plan-label" className="border-t border-[#E3DACE] pt-2 flex flex-col gap-2">
+              <span id="checkout-plan-label" className="text-[12px] font-extrabold text-[#071915]">Plano</span>
 
-              <div className="flex flex-col gap-2 w-full">
-                {planosPublicos.map((p) => {
-                  const isSelected = String(formData.plano) === String(p.id) || formData.plano === p.nome.toLowerCase();
-                  const priceText = p.valor_mensal > 0
-                    ? `R$ ${p.valor_mensal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}/mês`
-                    : 'Sob consulta';
+              {catalog.status === 'loading' && <p>Consultando planos…</p>}
+              {catalog.status === 'error' && (
+                <div role="alert">
+                  Não foi possível carregar o catálogo.{' '}
+                  <button type="button" className="underline" onClick={retryCatalog}>Tentar novamente</button>
+                </div>
+              )}
+              {catalog.status === 'ready' && !selectedPlan && (
+                <p role={hasSelection ? 'alert' : undefined} className="m-0 text-[13px] text-[#695F54]">
+                  {hasSelection ? 'Plano ou ciclo inválido ou indisponível. Escolha uma nova oferta.' : 'Escolha um plano e um ciclo.'}
+                </p>
+              )}
+              <div className="flex flex-col gap-2.5 w-full">
+                {plans.map((p) => {
+                  const isSelected = selectedPlan?.id === p.id;
+                  const availableCycles = (['mensal', 'anual'] as const).filter(c => cyclePrice(p, c) > 0);
+                  if (!availableCycles.length) return null;
 
                   return (
                     <div
                       key={p.id}
-                      onClick={() => setFormData(prev => ({ ...prev, plano: String(p.id) }))}
-                      className={`box-border w-full h-[50px] shrink-0 flex flex-row gap-3 px-4 justify-start items-center rounded-[10px] cursor-pointer transition-all ${
+                      className={`w-full rounded-xl border px-3 py-2.5 transition-colors sm:px-4 ${
                         isSelected
-                          ? 'bg-[#F1EDE6] outline outline-[1.5px] outline-[#171512] -outline-offset-[0.75px]'
-                          : 'bg-white outline outline-1 outline-[#DDD4C8] -outline-offset-[0.5px] hover:outline-[#B6AEA4]'
+                          ? 'border-[#171512] bg-[#F1EDE6]'
+                          : 'border-[#DDD4C8] bg-white'
                       }`}
                     >
-                      <div
-                        className={`w-[18px] shrink-0 h-[18px] rounded-full flex items-center justify-center transition-all ${
-                          isSelected
-                            ? 'bg-[#171512] outline outline-[1.5px] outline-[#171512]'
-                            : 'bg-white outline outline-[1.5px] outline-[#B6AEA4]'
-                        } -outline-offset-[0.75px]`}
-                      >
-                        {isSelected && <div className="w-1.5 h-1.5 rounded-full bg-[#F1EDE6]" />}
-                      </div>
-
-                      <div className="flex-1 flex flex-col gap-0.5 text-left">
-                        <div className="text-[13px] text-[#171512] font-semibold">{p.nome}</div>
-                        <div className="text-[11px] text-[#8A8177]">
+                      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+                        <div className="text-[15px] font-bold leading-tight text-[#171512]">{p.nome}</div>
+                        <div className="text-[11px] leading-tight text-[#695F54]">
                           Até {p.max_quadras} {p.max_quadras === 1 ? 'quadra' : 'quadras'} — Até {p.max_usuarios} {p.max_usuarios === 1 ? 'usuário' : 'usuários'}
                         </div>
                       </div>
 
-                      <div className="text-[13px] text-[#171512] font-medium">{priceText}</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {availableCycles.map(c => {
+                          const checked = isSelected && cycle === c;
+                          return (
+                            <label key={c} className={`flex min-h-[48px] cursor-pointer items-center gap-2 rounded-lg border px-2 py-1.5 transition-colors focus-within:ring-2 focus-within:ring-[#6E7C58] focus-within:ring-offset-1 sm:px-3 ${
+                              checked
+                                ? 'border-[#35462A] bg-[#E8EFDD] text-[#26361E]'
+                                : 'border-[#E3DACE] bg-[#FAF8F3] text-[#2B261F] hover:border-[#A79A88]'
+                            }`}>
+                              <input type="radio" name="oferta" checked={checked}
+                                className="m-0 h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#35462A]"
+                                disabled={isSubmitting} aria-label={`${p.nome} ${c}`}
+                                onChange={() => selectOffer(p.id, c)} />
+                              <span className="flex min-w-0 flex-col">
+                                <span className="text-[11px] font-medium leading-4">{c === 'anual' ? 'Anual' : 'Mensal'}</span>
+                                <span className="text-[13px] font-semibold leading-4 tabular-nums">
+                                  <span className="whitespace-nowrap">{formatPrice(cyclePrice(p, c))}</span>
+                                  <span className="text-[11px] font-normal">{c === 'anual' ? '/ano' : '/mês'}</span>
+                                </span>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
                     </div>
                   );
                 })}
@@ -682,9 +724,18 @@ export function Checkout() {
             </div>
 
             {/* Termos de Uso */}
-            <p className="text-[11px] leading-[14px] text-[#8A8177] m-0">
-              Ao criar a conta, você concorda com os Termos de Uso e a Política de Privacidade. Seus dados são protegidos conforme a LGPD.
-            </p>
+            {availability.termsOfUseUrl && availability.privacyPolicyUrl && (
+              <p className="text-[11px] leading-[14px] text-[#8A8177] m-0">
+                Consulte os <a href={availability.termsOfUseUrl} target="_blank" rel="noreferrer" className="underline">Termos de Uso</a> e a{' '}
+                <a href={availability.privacyPolicyUrl} target="_blank" rel="noreferrer" className="underline">Política de Privacidade</a> antes de criar a conta.
+              </p>
+            )}
+
+            {offerChanged && (
+              <p role="alert" className="rounded-[10px] border border-[#E3DACE] bg-[#FFF9ED] p-2.5 text-sm text-[#071915]">
+                A oferta mudou. Confira as condições atualizadas e confirme novamente.
+              </p>
+            )}
 
             {/* Mensagem de Erro */}
             {errorMsg && (
@@ -696,16 +747,40 @@ export function Checkout() {
               </div>
             )}
 
-            {/* Botão Criar Conta */}
+            {selectedPlan && (
+              <p className="text-sm text-[#071915]">
+                <strong>{selectedPlan.nome} {cycle} · {formatPrice(cyclePrice(selectedPlan, cycle))}</strong>
+                {cycle === 'anual' && ` (equivalente a ${formatPrice(cyclePrice(selectedPlan, cycle) / 12)}/mês)`}.
+                {' '}{availability.trialDays > 0
+                  ? `Primeira cobrança ao fim dos ${diasDeTrial(availability.trialDays)} de teste, pelo preço vigente naquela data.`
+                  : 'Primeira cobrança ao criar a conta. O pagamento libera o acesso.'}
+              </p>
+            )}
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || !selectedPlan}
               className="w-full h-[48px] bg-[#171512] hover:bg-[#2A2926] active:scale-[0.99] shadow-[0px_12px_24px_rgba(23,21,18,0.13)] flex items-center justify-center gap-2.5 rounded-[10px] border-none text-white text-[15px] font-normal cursor-pointer transition-all disabled:opacity-70 disabled:cursor-not-allowed mt-1"
             >
-              <span>{isSubmitting ? 'Criando conta...' : 'Criar conta e começar grátis'}</span>
+              <span>{isSubmitting ? 'Criando conta...' : availability.trialDays > 0
+                ? 'Criar conta e começar grátis' : 'Criar conta e ir para o pagamento'}</span>
               <IconArrowRight />
             </button>
-          </form>
+          </form> : (
+            <div className="flex flex-col gap-2 rounded-[10px] border border-[#E3DACE] p-4 text-sm text-[#071915]">
+              <p role={availability.status === 'error' ? 'alert' : 'status'} className="m-0">
+                {CHECKOUT_STATUS_MESSAGES[availability.status]}
+              </p>
+              {availability.status === 'error' && (
+                <button
+                  type="button"
+                  onClick={retry}
+                  className="self-start font-semibold underline"
+                >
+                  Tentar novamente
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Link Já Tem Conta */}
           <div className="w-full flex justify-center items-center gap-1 text-[13px] mt-1">

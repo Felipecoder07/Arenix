@@ -14,19 +14,22 @@ const dataDir = require('./runtimePaths').dataDir();
 if (!isTest && !fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 const dbPath = isTest ? ':memory:' : path.join(dataDir, 'courtmanager.sqlite');
 
-const db = new sqlite3.Database(dbPath, (err) => {
-  if (err) {
-    logger.error('Erro ao conectar com o banco de dados:', err.message);
-  } else {
+let db;
+const ready = new Promise((resolve, reject) => {
+  db = new sqlite3.Database(dbPath, err => {
+    if (err) return reject(err);
     if (!isTest) {
       logger.log('Conectado ao banco de dados SQLite.');
     }
-    // Habilitar Foreign Keys em todas as conexões
     db.run('PRAGMA foreign_keys = ON', (pragmaErr) => {
-      if (pragmaErr) logger.error('Erro ao habilitar foreign keys:', pragmaErr.message);
+      if (pragmaErr) reject(pragmaErr);
+      else resolve();
     });
-  }
+  });
 });
+// Database helpers are also used by local scripts that do not await startup.
+ready.catch(error => logger.error(error));
+db.ready = ready;
 
 // Promisify helpers
 db.getAsync = function (sql, params = []) {

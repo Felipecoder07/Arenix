@@ -8,6 +8,7 @@ export interface ReportReservation {
   hora_fim: string;
   valor_total: number;
   total_pago: number;
+  desconto?: number;
   saldo_devedor: number;
   status: string;
   status_pagamento: string;

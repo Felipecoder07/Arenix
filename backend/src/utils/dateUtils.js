@@ -3,14 +3,14 @@
  * Garante precisão de fuso horário em qualquer servidor local ou nuvem (AWS, Docker, Vercel, Railway).
  */
 
-const getTodayString = (timeZone = process.env.APP_TIMEZONE || 'America/Sao_Paulo') => {
+const getTodayString = (timeZone = process.env.APP_TIMEZONE || 'America/Sao_Paulo', instant = new Date()) => {
   const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit'
   });
-  return formatter.format(new Date()); // Retorna "YYYY-MM-DD"
+  return formatter.format(instant); // Retorna "YYYY-MM-DD"
 };
 
 const getLocalTimeString = (timeZone = process.env.APP_TIMEZONE || 'America/Sao_Paulo') => {
@@ -95,17 +95,20 @@ function calcularProximaDataVencimento(dataBaseStr, diaVencimento = 10, ciclo = 
   return `${ano}-${mesFormatado}-${diaFormatado}`;
 }
 
-/**
- * Retorna a quantidade de dias restantes no período de trial gratuito.
- */
-function calcularDiasRestantesTrial(trialExpiraEm) {
-  if (!trialExpiraEm) return 0;
-  const hojeStr = getTodayString();
-  if (trialExpiraEm < hojeStr) return 0;
-  const dHoje = new Date(hojeStr + 'T00:00:00Z');
-  const dTrial = new Date(trialExpiraEm + 'T00:00:00Z');
-  const diffMs = dTrial.getTime() - dHoje.getTime();
-  return Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+function instanteDoDia(valor) {
+  if (typeof valor !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(valor)) return NaN;
+  const date = new Date(valor + 'T00:00:00Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === valor ? date.getTime() : NaN;
+}
+
+function diasEntreDatas(inicio, fim) {
+  const diferenca = instanteDoDia(fim) - instanteDoDia(inicio);
+  return Number.isFinite(diferenca) ? diferenca / 86400000 : null;
+}
+
+/** Retorna a quantidade de dias restantes no período de trial gratuito. */
+function calcularDiasRestantesTrial(trialExpiraEm, hojeStr = getTodayString()) {
+  return Math.max(0, diasEntreDatas(hojeStr, trialExpiraEm) ?? 0);
 }
 
 module.exports = {
@@ -114,5 +117,6 @@ module.exports = {
   NOMES_MESES,
   formatarCompetencia,
   calcularProximaDataVencimento,
-  calcularDiasRestantesTrial
+  calcularDiasRestantesTrial,
+  diasEntreDatas
 };

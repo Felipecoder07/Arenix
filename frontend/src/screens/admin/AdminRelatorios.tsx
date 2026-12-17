@@ -237,7 +237,7 @@ export function AdminRelatorios() {
       const sep = ';';
 
       if (relAtivo === 'faturamento') {
-        rows.push(['Data', 'ID', 'Cliente', 'Quadra', 'Horário', 'Valor Total', 'Pago', 'Saldo', 'Métodos', 'Pagamento', 'Operador']);
+        rows.push(['Data', 'ID', 'Cliente', 'Quadra', 'Horário', 'Valor Total', 'Pago', 'Saldo', 'Métodos', 'Pagamento', 'Operador', 'Desconto']);
         exportData.reservas?.forEach((r) => {
           const saldo = Math.max(0, r.valor_total - r.total_pago);
           rows.push([
@@ -251,7 +251,8 @@ export function AdminRelatorios() {
             saldo.toFixed(2),
             r.metodos || '',
             r.status_pagamento,
-            r.operador_nome || ''
+            r.operador_nome || '',
+            (r.desconto ?? 0).toFixed(2)
           ]);
         });
       } else if (relAtivo === 'ocupacao') {
@@ -406,6 +407,7 @@ export function AdminRelatorios() {
                   <th>Quadra</th>
                   <th>Horário</th>
                   <th>Valor Total</th>
+                  <th>Desconto</th>
                   <th>Pago</th>
                   <th>Saldo</th>
                   <th>Método</th>
@@ -416,7 +418,7 @@ export function AdminRelatorios() {
               <tbody>
                 {reservas.length === 0 ? (
                   <tr>
-                    <td colSpan={11} style={{ textAlign: 'center', color: 'var(--muted)', padding: '40px' }}>
+                    <td colSpan={12} style={{ textAlign: 'center', color: 'var(--muted)', padding: '40px' }}>
                       Nenhum registro no período.
                     </td>
                   </tr>
@@ -431,6 +433,7 @@ export function AdminRelatorios() {
                         <td>{r.quadra_nome}</td>
                         <td>{r.hora_inicio}–{r.hora_fim}</td>
                         <td>{moeda(r.valor_total)}</td>
+                        <td>{r.desconto ? moeda(r.desconto) : '—'}</td>
                         <td style={{ color: '#22c55e', fontWeight: 500 }}>{moeda(r.total_pago)}</td>
                         <td style={{ color: saldo > 0 ? 'var(--danger)' : undefined, fontWeight: saldo > 0 ? 500 : undefined }}>
                           {saldo > 0 ? moeda(saldo) : '—'}

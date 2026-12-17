@@ -5,6 +5,9 @@ const db = require('../config/database');
 const logAuditEvent = require('../utils/auditLogger');
 const { criarCobrancaPix, criarCobrancaCartao, resolverContextoWebhookMercadoPago, liquidarWebhookMercadoPago } = require('../services/gatewayService');
 const { getTodayString, getLocalTimeString } = require('../utils/dateUtils');
+const { gerarPixEMV, lerValorPixEMVCentavos } = require('../utils/pixPayload');
+const { pixBalanceCents, scopeReservations } = require('../services/paymentLedgerService');
+const { consultPix, getPixIntent, validatedPixResponse } = require('../services/paymentIntentService');
 
 /**
  * Controller Público — Vitrine do Tenant (Sem Necessidade de Autenticação JWT)
@@ -244,69 +247,9 @@ const getDisponibilidadeBySlug = async (req, res) => {
   }
 };
 
-/**
- * Gerador de Payload Pix EMV QRCPS (Padrão Oficial Banco Central do Brasil)
- * Permite que o pagamento vá DIRETO para a conta bancária do Dono da Arena
- */
-function gerarPixEMV({ chave, nome, cidade = 'SAO PAULO', valor, txid = '***' }) {
-  const cleanChave = (chave || '').trim();
-  if (!cleanChave) return '';
-
-  const cleanNome = (nome || 'ARENA')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-zA-Z0-9 ]/g, '')
-    .substring(0, 25)
-    .toUpperCase();
-
-  const cleanCidade = (cidade || 'SAO PAULO')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-zA-Z0-9 ]/g, '')
-    .substring(0, 15)
-    .toUpperCase();
-
-  const valStr = Number.parseFloat(valor).toFixed(2);
-  const cleanTxid = (txid || '***').replace(/[^a-zA-Z0-9]/g, '').substring(0, 25) || '***';
-
-  const formatField = (id, value) => {
-    const len = String(value.length).padStart(2, '0');
-    return `${id}${len}${value}`;
-  };
-
-  const gui = formatField('00', 'BR.GOV.BCB.PIX');
-  const key = formatField('01', cleanChave);
-  const merchantAccount = formatField('26', `${gui}${key}`);
-
-  const payloadParts = [
-    formatField('00', '01'),
-    merchantAccount,
-    formatField('52', '0000'),
-    formatField('53', '986'),
-    formatField('54', valStr),
-    formatField('58', 'BR'),
-    formatField('59', cleanNome),
-    formatField('60', cleanCidade),
-    formatField('62', formatField('05', cleanTxid)),
-  ];
-
-  const payloadString = payloadParts.join('') + '6304';
-
-  let crc = 0xFFFF;
-  for (let i = 0; i < payloadString.length; i++) {
-    crc ^= (payloadString.charCodeAt(i) << 8);
-    for (let j = 0; j < 8; j++) {
-      if ((crc & 0x8000) !== 0) {
-        crc = (crc << 1) ^ 0x1021;
-      } else {
-        crc = crc << 1;
-      }
-      crc &= 0xFFFF;
-    }
-  }
-
-  const crcHex = (crc & 0xFFFF).toString(16).toUpperCase().padStart(4, '0');
-  return `${payloadString}${crcHex}`;
+function resolverModoPixArena(arena) {
+  if (['chave_pix', 'mercado_pago'].includes(arena.pix_checkout_mode)) return arena.pix_checkout_mode;
+  return arena.gateway_access_token?.trim() ? 'mercado_pago' : 'chave_pix';
 }
 
 // 4. Checkout Rápido sem Senha — Agendamento (Único ou Múltiplos Horários) + Gerar Pix
@@ -340,9 +283,7 @@ const agendarReservaPublica = async (req, res) => {
 
     const hasGateway = !!(arena.gateway_access_token?.trim());
     const hasChavePix = !!(arena.chave_pix?.trim());
-    const pixMode = arena.pix_checkout_mode === 'chave_pix' ? 'chave_pix'
-      : arena.pix_checkout_mode === 'mercado_pago' ? 'mercado_pago'
-      : hasGateway ? 'mercado_pago' : 'chave_pix';
+    const pixMode = resolverModoPixArena(arena);
 
     if (paymentMethod === 'card' && (!hasGateway || !arena.gateway_public_key?.trim())) {
       return res.status(400).json({ error: 'Pagamento com cartão não está configurado para esta arena.' });
@@ -384,12 +325,19 @@ const agendarReservaPublica = async (req, res) => {
     if (paymentMethod === 'pix') {
       try {
         if (pixMode === 'chave_pix') {
-          pixData = { gateway_ref: `PIX_ESTATICO_${primeiraReservaId}`, copia_cola: staticCopiaCola,
-            qr_code: await require('qrcode').toDataURL(staticCopiaCola) };
+          const amount = lerValorPixEMVCentavos(staticCopiaCola);
+          if (amount === inserted.valorTotalGeral) {
+            pixData = { gateway_ref: `PIX_ESTATICO_${primeiraReservaId}`, copia_cola: staticCopiaCola,
+              manual_confirmation: true, valor_total: amount / 100 };
+          }
         } else {
-          pixData = await criarCobrancaPix(primeiraReservaId, inserted.valorTotalGeral, arena.id);
+          pixData = await criarCobrancaPix(primeiraReservaId, inserted.valorTotalGeral, arena.id, { requireProvider: true });
+        }
+        if (pixData) {
+          pixData = await validarPixInicial(pixData, arena.id, primeiraReservaId, inserted.valorTotalGeral, pixMode);
         }
       } catch (eGateway) {
+        pixData = null;
         pixFailure = require('../utils/paymentProviderError').paymentErrorBody(eGateway);
         const safeMsg = String(eGateway?.message || '').replace(/[\r\n]/g, '');
         logger.warn('[Public Checkout Warning] Falha ao gerar Pix no gateway:', safeMsg);
@@ -433,10 +381,12 @@ const agendarReservaPublica = async (req, res) => {
       reservas_ids: reservasCriadasIds,
       gateway_ref: pixData.gateway_ref,
       copia_cola: pixData.copia_cola,
-      qr_code: pixData.qr_code || await require('qrcode').toDataURL(pixData.copia_cola),
-      manual_confirmation: pixMode === 'chave_pix',
-      valor_total: valorTotalGeral,
-      expira_em_minutos: pixMode === 'chave_pix' ? null : 15
+      qr_code: pixData.qr_code,
+      manual_confirmation: pixData.manual_confirmation,
+      valor_total: pixData.valor_total,
+      expira_em: pixData.expira_em,
+      expira_em_minutos: pixData.expira_em_segundos === null ? null : Math.ceil(pixData.expira_em_segundos / 60),
+      expira_em_segundos: pixData.expira_em_segundos
     });
   } catch (err) {
     if (reservasCriadasIds.length > 0) {
@@ -473,6 +423,8 @@ const pagarReservaCartaoPublica = async (req, res) => {
     if (reservations.length !== ids.length || new Set(reservations.map(row=>row.grupo_id)).size !== 1) return res.status(404).json({ error: 'Reservas não encontradas.' });
     const first = reservations[0];
     if (!first.grupo_id || reservations.some(row=>row.grupo_id!==first.grupo_id)) return res.status(409).json({ error: 'Grupo de reservas inválido.' });
+    const group = await db.getAsync('SELECT COUNT(*) AS total FROM Reservas WHERE tenant_id=? AND grupo_id=?', [arena.id, first.grupo_id]);
+    if (group.total !== reservations.length) return res.status(409).json({ error: 'Inclua todos os horários da reserva no pagamento.' });
     const total = reservations.reduce((sum,row)=>sum+Number(row.valor_total),0);
     if (!Number.isSafeInteger(total) || total <= 0) return res.status(400).json({ error: 'Valor de pagamento inválido.' });
     const payment = await criarCobrancaCartao(first.id,total,{
@@ -482,10 +434,7 @@ const pagarReservaCartaoPublica = async (req, res) => {
       installments: Number(card.installments),
       email: card.cardholderEmail.trim().toLowerCase(),
       identification: { type: card.identificationType, number: card.identificationNumber }
-    },arena.id);
-    if (['rejected','cancelled'].includes(payment.status)) {
-      await require('../services/bookingCancellationService').requestCancellation(ids,{tenantId:arena.id,onlyUnpaid:true,reason:'Pagamento com cartão recusado'});
-    }
+    },arena.id,{ publicCheckout: true });
     return res.json({ payment_status: payment.status, gateway_ref: payment.gateway_ref });
   } catch (err) {
     logger.error('[Public Controller Error] pagarReservaCartaoPublica:', err);
@@ -505,7 +454,7 @@ async function consultarELiquidarMercadoPago(reservaId, arenaId, gatewayAccessTo
     const context = await resolverContextoWebhookMercadoPago(transacao.gateway_ref);
     if (context) {
       await liquidarWebhookMercadoPago(transacao.gateway_ref, context);
-      return await db.getAsync('SELECT id, status, status_pagamento FROM Reservas WHERE id = ? AND tenant_id = ?', [reservaId, arenaId]);
+      return await db.getAsync('SELECT id, tenant_id, grupo_id, cliente_id, status, status_pagamento FROM Reservas WHERE id = ? AND tenant_id = ?', [reservaId, arenaId]);
     }
   } catch (eMp) {
     logger.warn('[Public Polling Warning] Erro ao consultar API do Mercado Pago:', eMp.message);
@@ -518,7 +467,7 @@ const getStatusReservaPublica = async (req, res) => {
   const { slug, reserva_id } = req.params;
 
   try {
-    let reserva = await db.getAsync('SELECT id, tenant_id, status, status_pagamento FROM Reservas WHERE id = ?', [reserva_id]);
+    let reserva = await db.getAsync('SELECT id, tenant_id, grupo_id, cliente_id, status, status_pagamento FROM Reservas WHERE id = ?', [reserva_id]);
     if (!reserva) {
       return res.status(404).json({ error: 'Reserva não encontrada.' });
     }
@@ -542,10 +491,15 @@ const getStatusReservaPublica = async (req, res) => {
       }
     }
 
+    const grupoParcial = reserva.status_pagamento === 'Pago' && reserva.grupo_id &&
+      (await pixBalanceCents(reserva)) !== 0;
+    const card = await db.getAsync(`SELECT state FROM PaymentIntents WHERE tenant_id=? AND scope=? AND method='Cartao'
+      ORDER BY created DESC, rowid DESC LIMIT 1`, [reserva.tenant_id, reserva.grupo_id || 'reservation:' + reserva.id]);
     res.json({
       reserva_id: reserva.id,
       status: reserva.status,
-      status_pagamento: reserva.status_pagamento
+      status_pagamento: grupoParcial ? 'Parcial' : reserva.status_pagamento,
+      card_payment_state: card?.state || null,
     });
   } catch (err) {
     logger.error('[Public Controller Error] getStatusReservaPublica:', err);
@@ -588,6 +542,9 @@ const getMinhasReservasAtleta = async (req, res) => {
               MIN(r.hora_inicio) as hora_inicio, MAX(r.hora_fim) as hora_fim, 
               SUM(r.valor_total)/100.0 as valor_total, COUNT(r.id) as total_horarios,
               c.cpf as cliente_cpf,
+              (SELECT i.state FROM PaymentIntents i WHERE i.tenant_id=r.tenant_id
+                AND i.scope=COALESCE(NULLIF(r.grupo_id,''),'reservation:' || r.id) AND i.method='Cartao'
+                ORDER BY i.created DESC,i.rowid DESC LIMIT 1) AS card_payment_state,
               CASE 
                 WHEN MAX(CASE WHEN r.status != 'Cancelada' THEN 1 ELSE 0 END) = 0 THEN 'Cancelada'
                 WHEN MAX(CASE WHEN r.status = 'Cancelamento pendente' THEN 1 ELSE 0 END) = 1 THEN 'Cancelamento pendente'
@@ -599,6 +556,21 @@ const getMinhasReservasAtleta = async (req, res) => {
                 WHEN MAX(CASE WHEN r.status = 'Cancelada' OR r.status_pagamento IN ('Estornado', 'Expirado', 'Cancelado (Pendente Estorno)', 'Desistência', 'Cancelado') THEN 1 ELSE 0 END) = 1 THEN MAX(r.status_pagamento)
                 ELSE 'Pendente'
               END as status_pagamento,
+              CASE
+                WHEN MIN(CASE WHEN r.status_pagamento = 'Estornado' THEN 1 ELSE 0 END) = 1 THEN 1
+                WHEN MIN(CASE
+                  WHEN r.status = 'Cancelada'
+                    AND r.status_pagamento NOT IN ('Cancelado (Pendente Estorno)', 'Conciliação pendente')
+                    AND COALESCE((SELECT SUM(pg.valor) FROM Pagamentos pg WHERE pg.reserva_id = r.id), 0) = 0
+                  THEN 1 ELSE 0 END) = 1
+                  AND MAX(CASE
+                    WHEN r.status_pagamento = 'Estornado' OR EXISTS (
+                      SELECT 1 FROM TransacoesGateway tx
+                      WHERE tx.reserva_id = r.id AND tx.status = 'Estornado'
+                    )
+                    THEN 1 ELSE 0 END) = 1
+                THEN 1 ELSE 0
+              END AS estorno_integral_confirmado,
               MAX(r.criado_em) as criado_em, r.codigo_validacao_cancelamento,
               tg.metodo as metodo_gateway, tg.status as status_gateway, tg.atualizado_em as data_gateway,
               p.metodo as metodo_pagamento, p.registrado_em as data_pagamento
@@ -636,6 +608,7 @@ const getMinhasReservasAtleta = async (req, res) => {
 
     const result = reservas.map(r => ({
       ...r,
+      estorno_integral_confirmado: Boolean(r.estorno_integral_confirmado),
       arena: {
         nome: arenaInfo?.nome || 'Arena',
         endereco: arenaInfo?.endereco || '',
@@ -655,75 +628,142 @@ const getMinhasReservasAtleta = async (req, res) => {
 // 14. Solicitar Recuperação de Senha do Atleta
 
 
-function calcularExpiracaoSegundos(criadoEm) {
-  const criadoEmRaw = criadoEm ? String(criadoEm).replace(' ', 'T') : new Date().toISOString();
-  const criadoEmStr = criadoEmRaw.endsWith('Z') ? criadoEmRaw : `${criadoEmRaw}Z`;
-  const criadoEmTime = new Date(criadoEmStr).getTime();
-  const agoraTime = Date.now();
-  const decorridoSegundos = Math.max(0, Math.floor((agoraTime - criadoEmTime) / 1000));
-  const restanteSegundos = Math.max(0, (15 * 60) - decorridoSegundos);
-  const expiraEmMinutos = Math.ceil(restanteSegundos / 60);
-  return { restanteSegundos, expiraEmMinutos };
+const PIX_REVIEW = { paymentPendingReview: true };
+
+async function resolverPixDados(reserva, arena, balance) {
+  if (!balance) return PIX_REVIEW;
+  const members = await scopeReservations(reserva);
+  const savedCodes = new Set(members.map(row => row.pix_copia_cola).filter(code => code != null));
+  if (savedCodes.size > 1 || (savedCodes.size && members.some(row => row.pix_checkout_mode === 'mercado_pago'))) return PIX_REVIEW;
+  let [copiaCola] = savedCodes;
+  if (!savedCodes.size) {
+    const intent = await getPixIntent(reserva.id, arena.id);
+    if (intent) {
+      if (!members.some(row => row.id === intent.reserva_id)) return PIX_REVIEW;
+      if (intent.state === 'failed') {
+        const { paymentError, normalizePaymentError, paymentErrorBody } = require('../utils/paymentProviderError');
+        return { ...PIX_REVIEW, payment_state: 'failed', payment_error: paymentErrorBody(
+          normalizePaymentError(paymentError('PIX_PROVIDER_REJECTED'), intent.id)) };
+      }
+      const pix = validatedPixResponse(intent, balance);
+      if (reserva.pix_checkout_mode === 'mercado_pago' && pix?.manual_confirmation) return PIX_REVIEW;
+      return pix || PIX_REVIEW;
+    }
+
+    const placeholders = members.map(() => '?').join(',');
+    const legacyTransaction = await db.getAsync(`SELECT 1 FROM TransacoesGateway
+      WHERE metodo='Pix' AND reserva_id IN (${placeholders}) LIMIT 1`, members.map(row => row.id));
+    if (legacyTransaction) return PIX_REVIEW;
+    const mode = reserva.pix_checkout_mode || resolverModoPixArena(arena);
+    if (mode === 'mercado_pago') return arena.gateway_access_token?.trim() ? PIX_REVIEW : { errorConfig: true };
+    if (!arena.chave_pix?.trim()) return { errorConfig: true };
+    copiaCola = gerarPixEMV({ chave: arena.chave_pix.trim(), nome: arena.titular_pix || arena.nome || 'Arena',
+      cidade: arena.cidade_pix || 'SAO PAULO', valor: balance / 100, txid: `RES${members[0].id}` });
+    await db.runAsync(`UPDATE Reservas SET pix_checkout_mode='chave_pix',pix_copia_cola=? WHERE id IN (${placeholders})`,
+      [copiaCola, ...members.map(row => row.id)]);
+  }
+  const amount = lerValorPixEMVCentavos(copiaCola);
+  if (amount === null || amount > balance || (!savedCodes.size && amount !== balance)) return PIX_REVIEW;
+  return { gateway_ref: `PIX_ESTATICO_${members[0].id}`, copia_cola: copiaCola,
+    valor_total: amount / 100, manual_confirmation: true };
 }
 
-async function resolverPixDados(reserva, arena) {
-  let transacao = await db.getAsync('SELECT gateway_ref FROM TransacoesGateway WHERE reserva_id = ? ORDER BY id DESC', [reserva.id]);
-  const modo = reserva.pix_checkout_mode || (transacao ? 'mercado_pago'
-    : arena.pix_checkout_mode === 'chave_pix' ? 'chave_pix'
-    : arena.pix_checkout_mode === 'mercado_pago' ? 'mercado_pago'
-    : arena.gateway_access_token?.trim() ? 'mercado_pago' : 'chave_pix');
-  if (modo === 'chave_pix') {
-    if (reserva.pix_copia_cola) {
-      return { gatewayRef: `PIX_ESTATICO_${reserva.id}`, copiaCola: reserva.pix_copia_cola,
-        qrCode: await require('qrcode').toDataURL(reserva.pix_copia_cola), manualConfirmation: true };
-    }
-    if (!arena.chave_pix?.trim()) return { errorConfig: true };
-    const full = await db.getAsync('SELECT * FROM Reservas WHERE id=?', [reserva.id]);
-    const members = await require('../services/paymentLedgerService').scopeReservations(full);
-    let balance = 0;
-    for (const member of members) {
-      const paid = await db.getAsync('SELECT COALESCE(SUM(valor),0) AS total FROM Pagamentos WHERE reserva_id=?', [member.id]);
-      balance += Math.max(0, member.valor_total - paid.total);
-    }
-    const copiaCola = gerarPixEMV({ chave: arena.chave_pix.trim(), nome: arena.titular_pix || arena.nome || 'Arena',
-      cidade: arena.cidade_pix || 'SAO PAULO', valor: balance / 100, txid: `RES${reserva.id}` });
-    return { gatewayRef: `PIX_ESTATICO_${reserva.id}`, copiaCola,
-      qrCode: await require('qrcode').toDataURL(copiaCola), manualConfirmation: true };
-  }
-  if (!arena.gateway_access_token?.trim()) return { errorConfig: true };
-  let gatewayRef = transacao?.gateway_ref || null;
-  let copiaCola = null;
-  let qrCode = null;
-  let expiresAt = null;
+function loadPixReservation(id, tenant) {
+  return db.getAsync(`SELECT r.*, q.nome AS quadra_nome, b.reason AS cancellation_reason
+    FROM Reservas r
+    JOIN Quadras q ON q.id=r.quadra_id AND q.tenant_id=r.tenant_id
+    LEFT JOIN BookingCancellations b ON b.reserva_id=r.id
+    WHERE r.id=? AND r.tenant_id=?`, [id, tenant]);
+}
 
+function pixReviewResponse(reserva, pix) {
+  return { status: 202, body: {
+    payment_pending_review: true,
+    payment_state: pix?.payment_state || 'unknown',
+    payment_error: pix?.payment_error,
+    reserva_id: reserva.id,
+    message: 'Não foi possível confirmar a cobrança Pix. Consulte o status antes de tentar novamente.'
+  } };
+}
+
+function pixCancellationResponse(reserva) {
+  if (reserva.cancellation_reason === 'Expiração do checkout' || reserva.status_pagamento === 'Expirado') {
+    return pixReviewResponse(reserva);
+  }
+  if (['Cancelada', 'Cancelamento pendente'].includes(reserva.status)) {
+    return { status: 400, body: { error: 'Esta reserva foi cancelada ou expirou por falta de pagamento.' } };
+  }
+  return null;
+}
+
+function prazoPix(created, expiresAt) {
+  const timestamp = String(created).replace(' ', 'T');
+  const utc = /(?:Z|[+-]\d\d:?\d\d)$/i.test(timestamp) ? timestamp : timestamp + 'Z';
+  const orderExpiry = Date.parse(utc) + 15 * 60 * 1000;
+  return Math.min(orderExpiry, Date.parse(expiresAt));
+}
+
+async function validarPixInicial(pix, tenantId, reservaId, amount, mode) {
+  const manual = mode === 'chave_pix';
+  if (pix.valor_total !== amount / 100 || Boolean(pix.manual_confirmation) !== manual) return null;
+  const qrCode = pix.qr_code || await require('qrcode').toDataURL(pix.copia_cola);
+  const reserva = await loadPixReservation(reservaId, tenantId);
+  if (!reserva || pixCancellationResponse(reserva) || !(amount <= await pixBalanceCents(reserva))) return null;
+
+  const expires = manual ? null : prazoPix(reserva.criado_em, pix.expira_em);
+  const seconds = manual ? null : Math.ceil((expires - Date.now()) / 1000);
+  if (!manual && !(seconds > 0)) return null;
+  return { ...pix, qr_code: qrCode,
+    expira_em: manual ? null : new Date(expires).toISOString(), expira_em_segundos: seconds };
+}
+
+async function respostaPixAtual(reserva, arena, balance) {
+  if (await db.getAsync(`SELECT 1 FROM PaymentIntents WHERE tenant_id=? AND scope=? AND method='Cartao'
+    AND state IN ('creating','pending','unknown')`, [reserva.tenant_id, reserva.grupo_id || 'reservation:' + reserva.id])) {
+    return { status: 409, body: { error: 'Pagamento no cartão em processamento. Aguarde a confirmação antes de pagar novamente.' } };
+  }
+  const cancelled = pixCancellationResponse(reserva);
+  if (cancelled) return cancelled;
+  if (reserva.status_pagamento === 'Pago' && (!reserva.grupo_id || balance === 0)) {
+    return { status: 200, body: { reserva_id: reserva.id, status: reserva.status, status_pagamento: 'Pago',
+      message: 'Esta reserva já foi paga com sucesso!' } };
+  }
+  const pix = await resolverPixDados(reserva, arena, balance);
+  if (pix.paymentPendingReview) return pixReviewResponse(reserva, pix);
+  if (pix.errorConfig) {
+    return { status: 400, body: {
+      payment_not_configured: true,
+      telefone_arena: arena.telefone || null,
+      error: 'Esta arena não tem a forma de Pix da reserva configurada. Entre em contato com a recepção.'
+    } };
+  }
+  let qrCode;
   try {
-      const service = require('../services/paymentIntentService');
-      const intent = await service.consultPix(reserva.id, arena.id);
-      if (intent?.state === 'failed') return { paymentPendingReview: true, payment_state: 'failed',
-        payment_error: require('../utils/paymentProviderError').paymentErrorBody(
-          require('../utils/paymentProviderError').normalizePaymentError(
-            require('../utils/paymentProviderError').paymentError('PIX_PROVIDER_REJECTED'), intent.id)) };
-      const pixData = service.cachedResponse(intent);
-      if (pixData) {
-        gatewayRef = pixData.gateway_ref || gatewayRef;
-        copiaCola = pixData.copia_cola;
-        qrCode = pixData.qr_code;
-        expiresAt = pixData.expira_em;
-      }
-  } catch (eGateway) {
-    const safeMsg = String(eGateway?.message || '').replace(/[\r\n]/g, '');
-    logger.warn('[Public Controller Warning] Erro ao re-gerar Pix via gatewayService:', safeMsg);
+    qrCode = pix.qr_code || await require('qrcode').toDataURL(pix.copia_cola);
+  } catch {
+    return pixReviewResponse(reserva);
   }
-
-  if (!copiaCola) {
-    return { paymentPendingReview: true };
-  }
-
-  if (!qrCode) {
-    qrCode = await require('qrcode').toDataURL(copiaCola);
-  }
-
-  return { gatewayRef, copiaCola, qrCode, expiresAt };
+  const manual = Boolean(pix.manual_confirmation);
+  const expires = manual ? null : prazoPix(reserva.criado_em, pix.expira_em);
+  const seconds = manual ? null : Math.ceil((expires - Date.now()) / 1000);
+  if (!manual && !(seconds > 0)) return pixReviewResponse(reserva);
+  return { status: 200, body: {
+    reserva_id: reserva.id,
+    quadra_nome: reserva.quadra_nome,
+    data_reserva: reserva.data_reserva,
+    hora_inicio: reserva.hora_inicio,
+    hora_fim: reserva.hora_fim,
+    valor_total: pix.valor_total,
+    status: reserva.status,
+    status_pagamento: reserva.status_pagamento === 'Pago' ? 'Parcial' : reserva.status_pagamento,
+    gateway_ref: pix.gateway_ref,
+    copia_cola: pix.copia_cola,
+    qr_code: qrCode,
+    expira_em: manual ? null : new Date(expires).toISOString(),
+    manual_confirmation: manual,
+    expira_em_minutos: manual ? null : Math.ceil(seconds / 60),
+    expira_em_segundos: seconds
+  } };
 }
 
 // 16. Recuperar/Obter Dados do Pix de uma Reserva Pendente
@@ -741,76 +781,25 @@ const obterPixReservaPendente = async (req, res) => {
 
     await expirarReservasAntigas(arena.id);
 
-    const reserva = await db.getAsync(
-      `SELECT r.id, r.tenant_id, r.cliente_id, r.quadra_id, q.nome as quadra_nome, 
-              r.data_reserva, r.hora_inicio, r.hora_fim, r.valor_total, 
-              r.status, r.status_pagamento, r.criado_em, r.pix_checkout_mode, r.pix_copia_cola,
-              c.nome as cliente_nome, c.email as cliente_email, c.telefone as cliente_telefone, c.cpf as cliente_cpf
-       FROM Reservas r
-       JOIN Quadras q ON r.quadra_id = q.id
-       LEFT JOIN Clientes c ON r.cliente_id = c.id
-       WHERE r.id = ? AND r.tenant_id = ?`,
-      [reserva_id, arena.id]
-    );
+    const reserva = await loadPixReservation(reserva_id, arena.id);
 
     if (!reserva) {
       return res.status(404).json({ error: 'Reserva não encontrada.' });
     }
 
-    if (['Cancelada','Cancelamento pendente'].includes(reserva.status) || reserva.status_pagamento === 'Expirado') {
-      return res.status(400).json({ error: 'Esta reserva foi cancelada ou expirou por falta de pagamento.' });
+    if (!pixCancellationResponse(reserva) && !reserva.pix_copia_cola &&
+        (reserva.status_pagamento !== 'Pago' || reserva.grupo_id)) {
+      await consultPix(reserva.id, arena.id);
     }
 
-    if (reserva.status_pagamento === 'Pago') {
-      return res.json({
-        reserva_id: reserva.id,
-        status: reserva.status,
-        status_pagamento: 'Pago',
-        message: 'Esta reserva já foi paga com sucesso!'
-      });
-    }
-
-    const pixDados = await resolverPixDados(reserva, arena);
-    const current = await db.getAsync('SELECT status,status_pagamento FROM Reservas WHERE id=?', [reserva.id]);
-    if (current.status_pagamento === 'Pago' || ['Cancelada', 'Cancelamento pendente'].includes(current.status)) {
-      return res.json({ reserva_id: reserva.id, ...current });
-    }
-    if (pixDados.errorConfig) {
-      return res.status(400).json({
-        payment_not_configured: true,
-        telefone_arena: arena.telefone || null,
-        error: 'Esta arena não tem a forma de Pix da reserva configurada. Entre em contato com a recepção.'
-      });
-    }
-    if (pixDados.paymentPendingReview) {
-      return res.status(202).json({
-        payment_pending_review: true,
-        payment_state: pixDados.payment_state || 'unknown',
-        payment_error: pixDados.payment_error,
-        reserva_id: reserva.id,
-        message: 'Não foi possível confirmar a cobrança Pix. Consulte o status antes de tentar novamente.'
-      });
-    }
-
-    const { restanteSegundos, expiraEmMinutos } = calcularExpiracaoSegundos(reserva.criado_em);
-
-    res.json({
-      reserva_id: reserva.id,
-      quadra_nome: reserva.quadra_nome,
-      data_reserva: reserva.data_reserva,
-      hora_inicio: reserva.hora_inicio,
-      hora_fim: reserva.hora_fim,
-      valor_total: reserva.valor_total / 100,
-      status: reserva.status,
-      status_pagamento: reserva.status_pagamento,
-      gateway_ref: pixDados.gatewayRef,
-      copia_cola: pixDados.copiaCola,
-      qr_code: pixDados.qrCode,
-      expira_em: pixDados.expiresAt || null,
-      manual_confirmation: Boolean(pixDados.manualConfirmation),
-      expira_em_minutos: pixDados.manualConfirmation ? null : expiraEmMinutos,
-      expira_em_segundos: pixDados.manualConfirmation ? null : restanteSegundos
+    const result = await db.transaction(async () => {
+      const current = await loadPixReservation(reserva.id, arena.id);
+      if (!current || current.cliente_id !== reserva.cliente_id || current.grupo_id !== reserva.grupo_id) {
+        return { status: 404, body: { error: 'Reserva não encontrada.' } };
+      }
+      return respostaPixAtual(current, arena, await pixBalanceCents(current));
     });
+    res.status(result.status).json(result.body);
   } catch (err) {
     logger.error('[Public Controller Error] obterPixReservaPendente:', err);
     res.status(500).json({ error: 'Erro ao consultar dados do Pix da reserva.' });
@@ -835,22 +824,33 @@ const cancelarReservaAtleta = async (req,res) => {
   }catch(error){res.status(error.status||500).json({error:require('../utils/security').publicError(error)});}
 };
 
-// Exclusão Definitiva de Conta de Atleta (LGPD) — Requer Autenticação Estrita JWT
-const excluirContaAtleta = async(req,res)=>{
+const excluirContaAtleta = async (req, res) => {
+  const { httpError, publicError } = require('../utils/security');
+  const { logout } = require('../services/sessionService');
+  const privacy = require('../services/privacyDeletion');
   try {
-    const arena=await db.getAsync('SELECT id FROM Arenas WHERE slug=? AND status=1',[req.params.slug]);
-    if(!arena) return res.status(404).json({error:'Arena não encontrada.'});
-    const user=await db.getAsync('SELECT senha_hash FROM Usuarios WHERE id=?',[req.user.id]);
-    if(typeof req.body.senha!=='string'||!await require('bcrypt').compare(req.body.senha,user.senha_hash)) return res.status(403).json({error:'Confirme sua senha.'});
-    await db.transaction(async()=>{
-    const members=await db.allAsync('SELECT cliente_id,tenant_id FROM ClientMemberships WHERE usuario_id=? AND verified=1',[req.user.id]);
-    for(const m of members) await db.runAsync("UPDATE Clientes SET nome='Conta removida',email=NULL,telefone=NULL,cpf=NULL,avatar_url=NULL,ativo=0 WHERE id=? AND tenant_id=?",[m.cliente_id,m.tenant_id]);
-    await db.runAsync("UPDATE Usuarios SET ativo=0,nome='Conta removida',email=? WHERE id=?",['deleted-'+req.user.id+'@invalid.local',req.user.id]);
-    await require('../services/sessionService').revokeUser(req.user.id);
+    const userId = req.user.id;
+    const arena = await db.getAsync('SELECT id FROM Arenas WHERE slug=? AND status=1', [req.params.slug]);
+    if (!arena) throw httpError(404, 'Arena não encontrada.');
+    const { senha } = req.body ?? {};
+    const user = await db.getAsync('SELECT senha_hash FROM Usuarios WHERE id=? AND ativo=1', [userId]);
+    if (!user) throw httpError(401, 'Sessão expirada ou revogada.');
+    if (typeof senha !== 'string' || !senha || Buffer.byteLength(senha, 'utf8') > 72 ||
+        !await require('bcrypt').compare(senha, user.senha_hash)) {
+      throw httpError(403, 'Senha incorreta. Confirme sua senha atual.');
+    }
+
+    await db.transaction(async () => {
+      const current = await db.getAsync('SELECT 1 FROM Usuarios WHERE id=? AND ativo=1 AND senha_hash=?', [userId,user.senha_hash]);
+      if (!current) throw httpError(401, 'Sessão expirada ou revogada.');
+      await privacy.stage(userId);
     });
-    await require('../services/sessionService').logout(req,res);
-    res.json({success:true,message:'Conta desativada. Histórico financeiro preservado.'});
-  } catch(e){res.status(500).json({error:'Nao foi possivel excluir a conta.'});}
+    await privacy.complete(userId);
+    await logout(req, res);
+    res.json({ success: true, message: 'Conta desativada. Histórico financeiro preservado.' });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: publicError(error, 'Não foi possível excluir a conta.') });
+  }
 };
 
 module.exports = {

@@ -20,7 +20,8 @@ const listarGrade = async (req, res) => {
     // Pegar reservas confirmadas/pendentes/parciais do intervalo
     const reservas = await db.allAsync(`
       SELECT r.id,r.cliente_id,r.quadra_id,r.data_reserva,r.hora_inicio,r.hora_fim,r.valor_total,r.status,r.status_pagamento,r.esporte,r.grupo_id,COALESCE(bc.nome,c.nome) as cliente_nome,
-             COALESCE((SELECT SUM(valor) FROM Pagamentos WHERE reserva_id = r.id), 0) as valor_pago
+             COALESCE((SELECT SUM(valor) FROM Pagamentos WHERE reserva_id = r.id), 0) as valor_pago,
+             COALESCE((SELECT SUM(desconto_centavos) FROM Pagamentos WHERE reserva_id = r.id), 0) as desconto_centavos
       FROM Reservas r 
       LEFT JOIN Clientes c ON r.cliente_id = c.id AND c.tenant_id=r.tenant_id
       LEFT JOIN BookingContacts bc ON bc.grupo_id=r.grupo_id AND bc.tenant_id=r.tenant_id
@@ -48,7 +49,8 @@ const listarGrade = async (req, res) => {
     const formattedReservas = reservas.map(r => ({
       ...r,
       valor_total: (r.valor_total || 0) / 100,
-      valor_pago: (r.valor_pago || 0) / 100
+      valor_pago: (r.valor_pago || 0) / 100,
+      desconto: r.desconto_centavos / 100
     }));
 
     res.json({ quadras: formattedQuadras, reservas: formattedReservas, bloqueios });
@@ -65,6 +67,14 @@ const criarReserva=async(req,res)=>{
   const result={reserva_id:inserted.reservasCriadasIds[0],reservas_ids:inserted.reservasCriadasIds,valor_total:inserted.valorTotalGeral / 100,status_pagamento:balance.status_pagamento};
   logAuditEvent(req.user.id,'Criacao de reserva','Reserva: '+result.reserva_id,req.ip);
   res.status(201).json({message:'Reserva criada.',...result});
+  if (inserted.confirmacaoAgendada) {
+    void require('../services/bookingConfirmationEmailService').enviar(req.user.tenant_id, inserted.grupoId)
+      .catch(() => logger.error('Falha ao processar a confirmação de reserva.'));
+  }
+  for (const pagamentoId of inserted.comprovantesAgendados) {
+    void require('../services/manualPaymentReceiptEmailService').enviar(req.user.tenant_id, pagamentoId)
+      .catch(() => logger.error('Falha ao processar o comprovante de pagamento.'));
+  }
  }catch(e){res.status(e.status||500).json({error: require('../utils/security').publicError(e, 'Erro ao criar reserva.')});}
 };
 

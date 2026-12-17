@@ -1,6 +1,15 @@
 const db = require('../config/database');
 const { httpError } = require('../utils/security');
+const { ensureSecuritySchema } = require('../config/securitySchema');
 const escapeHtml = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+const tentativasEmCurso = new Set();
+
+function estadoEntrega(estado, ultima) {
+  if (estado === 'enviando') return ultima && tentativasEmCurso.has(ultima.id) ? 'enviando' : 'incerto';
+  if (estado === 'falhou' && ultima?.estado !== 'falhou') return 'incerto';
+  return estado;
+}
 
 async function criar({ message, audience, channel, scheduledAt, expiresAt }) {
   if (typeof message !== 'string' || !message.trim() || message.length > 1000 ||
@@ -23,6 +32,7 @@ async function criar({ message, audience, channel, scheduledAt, expiresAt }) {
 }
 
 async function processar() {
+  await ensureSecuritySchema(db);
   const now = new Date().toISOString();
   await db.transaction(async () => {
     const due = await db.allAsync(`SELECT * FROM ComunicadosSaaS WHERE ativo=1 AND estado='agendado'
@@ -45,15 +55,75 @@ async function processar() {
         AND estado='publicado' AND julianday(expira_em)>julianday('now')`,[item.comunicado_id]);
       if (!comunicado) return null;
       const updated = await db.runAsync("UPDATE ComunicadoEntregas SET estado='enviando' WHERE comunicado_id=? AND email=? AND estado='pendente'",[item.comunicado_id,item.email]);
-      return updated.changes ? comunicado : null;
+      if (!updated.changes) return null;
+      const tentativa = await db.runAsync(`INSERT INTO ComunicadoTentativas (comunicado_id,email,em,estado)
+        VALUES (?,?,?,'enviando')`, [item.comunicado_id, item.email, Date.now()]);
+      return { ...comunicado, tentativaId: tentativa.lastID };
     });
     if (!claimed) continue;
-    // Claim before SMTP prevents simultaneous workers/restarts from sending twice.
-    // A crash during SMTP leaves 'enviando': delivery is uncertain, not retried.
-    let enviado = false;
-    try { enviado = await require('./emailService').sendEmail(item.email,'Comunicado Oficial - Arenix CourtManager',`<p>${escapeHtml(claimed.mensagem).replace(/\n/g,'<br>')}</p>`); } catch { /* record failure */ }
-    await db.runAsync('UPDATE ComunicadoEntregas SET estado=? WHERE comunicado_id=? AND email=?',[enviado ? 'enviado' : 'falhou',item.comunicado_id,item.email]);
+    tentativasEmCurso.add(claimed.tentativaId);
+    try {
+      let estado = 'incerto';
+      try {
+        const resultado = await require('./emailService').sendEmail(
+          item.email, 'Comunicado Oficial - Arenix CourtManager', `<p>${escapeHtml(claimed.mensagem).replace(/\n/g,'<br>')}</p>`,
+          { deliveryStatus: true }
+        );
+        if (resultado === true || resultado === 'enviado') estado = 'enviado';
+        if (resultado === false || resultado === 'falhou') estado = 'falhou';
+      } catch { /* Uma falha sem confirmação permanece incerta. */ }
+
+      await db.transaction(async () => {
+        await db.runAsync('UPDATE ComunicadoTentativas SET estado=? WHERE id=? AND estado=?', [estado, claimed.tentativaId, 'enviando']);
+        // Mantém o estado durável compatível com os contadores antigos e fora da fila.
+        const estadoFila = estado === 'incerto' ? 'enviando' : estado;
+        await db.runAsync('UPDATE ComunicadoEntregas SET estado=? WHERE comunicado_id=? AND email=? AND estado=?',
+          [estadoFila, item.comunicado_id, item.email, 'enviando']);
+      });
+    } finally {
+      tentativasEmCurso.delete(claimed.tentativaId);
+    }
   }
 }
 
-module.exports = { criar, processar };
+async function listarEntregas(id) {
+  await ensureSecuritySchema(db);
+  const rows = await db.allAsync(`SELECT e.email, e.estado AS estado_entrega, t.id, t.em, t.estado,
+      (c.ativo=1 AND c.estado='publicado' AND c.canal='email' AND julianday(c.expira_em)>julianday('now')) AS reenviavel
+    FROM ComunicadosSaaS c
+    LEFT JOIN ComunicadoEntregas e ON e.comunicado_id=c.id
+    LEFT JOIN ComunicadoTentativas t ON t.comunicado_id=c.id AND t.email=e.email
+    WHERE c.id=? ORDER BY e.email,t.id DESC`, [id]);
+  if (!rows.length) throw httpError(404, 'Comunicado não encontrado.');
+
+  const entregas = new Map();
+  for (const row of rows) {
+    if (row.email === null) continue;
+    if (!entregas.has(row.email)) {
+      const estado = estadoEntrega(row.estado_entrega, row.id === null ? undefined : row);
+      entregas.set(row.email, {
+        email: row.email, estado, ultima_tentativa_em: row.em,
+        pode_reenviar: row.reenviavel === 1 && estado === 'falhou', tentativas: []
+      });
+    }
+    if (row.id !== null) {
+      const interrompido = row.estado === 'enviando' && !tentativasEmCurso.has(row.id);
+      entregas.get(row.email).tentativas.push({ em: row.em, estado: interrompido ? 'incerto' : row.estado });
+    }
+  }
+  return [...entregas.values()];
+}
+
+async function reagendarEntrega(id, email) {
+  if (typeof email !== 'string' || !email.trim() || email.length > 254) throw httpError(400, 'Informe o e-mail do destinatário.');
+  await ensureSecuritySchema(db);
+  const result = await db.runAsync(`UPDATE ComunicadoEntregas SET estado='pendente'
+    WHERE comunicado_id=? AND email=? AND estado='falhou'
+      AND EXISTS (SELECT 1 FROM ComunicadosSaaS c WHERE c.id=ComunicadoEntregas.comunicado_id
+        AND c.ativo=1 AND c.estado='publicado' AND c.canal='email' AND julianday(c.expira_em)>julianday('now'))
+      AND (SELECT t.estado FROM ComunicadoTentativas t WHERE t.comunicado_id=ComunicadoEntregas.comunicado_id
+        AND t.email=ComunicadoEntregas.email ORDER BY t.id DESC LIMIT 1)='falhou'`, [id, email.trim().toLowerCase()]);
+  if (!result.changes) throw httpError(409, 'A entrega não está disponível para reenvio.');
+}
+
+module.exports = { criar, processar, listarEntregas, reagendarEntrega };

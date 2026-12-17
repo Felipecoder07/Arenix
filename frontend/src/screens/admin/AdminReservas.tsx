@@ -5,7 +5,7 @@ import { useRefundQuote } from '../../hooks/useRefundQuote';
 import { usePixRecovery } from '../../hooks/usePixRecovery';
 import { RefundNotice } from '../../components/RefundNotice';
 import { useCallback, useState, useEffect, useMemo, useRef } from 'react';
-import { useOutletContext } from 'react-router-dom';
+import { useOutletContext, useSearchParams } from 'react-router-dom';
 import {
   CreditCard,
   ChevronLeft,
@@ -72,6 +72,7 @@ interface Reserva {
   status_pagamento: string;
   valor_total: number;
   valor_pago: number;
+  desconto?: number;
   total_pago?: number;
   observacoes?: string;
   data_reserva: string;
@@ -126,6 +127,29 @@ const parseCurrencyToFloat = (value: string) => {
   const clean = value.replace(/\./g, '').replace(',', '.');
   return Number.parseFloat(clean) || 0;
 };
+
+type PixChargeResponse = {
+  gateway_ref: string;
+  qr_code?: string;
+  qr_code_base64?: string;
+  copia_cola?: string;
+  manual_confirmation?: boolean;
+  is_estatico?: boolean;
+  expira_em?: string;
+  valor_total?: number;
+};
+
+function pixChargeFromResponse(response: PixChargeResponse, amount: number) {
+  return {
+    gatewayRef: response.gateway_ref,
+    qrCode: response.qr_code ||
+      (response.qr_code_base64 ? `data:image/png;base64,${response.qr_code_base64}` : ''),
+    copiaCola: response.copia_cola || '',
+    manual: Boolean(response.manual_confirmation || response.is_estatico),
+    expiresAt: response.expira_em ? Date.parse(response.expira_em) : null,
+    amount: response.valor_total ?? amount,
+  };
+}
 
 const getWeekRange = (dateStr: string) => {
   const d = new Date(dateStr + 'T12:00:00');
@@ -275,8 +299,13 @@ export const AdminGradeSlot: React.FC<AdminGradeSlotProps> = ({
 
 export function AdminReservas() {
   const pixRecovery = usePixRecovery();
-  const outletContext = useOutletContext<{ onToggleSidebar?: () => void }>() || {};
-  const onToggleSidebar = outletContext.onToggleSidebar;
+  const { onToggleSidebar, activityCursor } = useOutletContext<{ onToggleSidebar?: () => void; activityCursor?: number }>() || {};
+  const [searchParams, setSearchParams] = useSearchParams();
+  const dateParam = searchParams.get('data') || '';
+  const parsedDate = new Date(`${dateParam}T00:00:00Z`);
+  const requestedDate = /^\d{4}-\d{2}-\d{2}$/.test(dateParam) && Number.isFinite(parsedDate.getTime())
+    && parsedDate.toISOString().slice(0, 10) === dateParam ? dateParam : '';
+  const requestedReservation = Number(searchParams.get('reserva'));
 
   const { arenaName, clientPortalUrl } = useArenaPortal();
   const gradeInterval = safeStorage.getItem('grade_interval') === '30' ? 30 : 60;
@@ -340,7 +369,8 @@ export function AdminReservas() {
   const [grade, setGrade] = useState<GradeData | null>(null);
   const [loading, setLoading] = useState(true);
   const [gradeError, setGradeError] = useState('');
-  const gradeRequest = useRef(0);
+  const gradeRequest = useRef<AbortController | null>(null);
+  const lastActivity = useRef(activityCursor);
   const [agendaNow, setAgendaNow] = useState(() => new Date());
   useEffect(() => {
     const timer = setInterval(() => setAgendaNow(new Date()), 60000);
@@ -363,9 +393,11 @@ export function AdminReservas() {
   >(null);
 
   // Estados de Gateway Pix
-  const [gatewayRef, setGatewayRef] = useState('');
-  const [qrCode, setQrCode] = useState('');
-  const [copiaCola, setCopiaCola] = useState('');
+  const [pixCharge, setPixCharge] = useState<ReturnType<typeof pixChargeFromResponse> | null>(null);
+  const [expiredPixCharge, setExpiredPixCharge] = useState<typeof pixCharge>(null);
+  const pixExpired = pixCharge !== null && pixCharge === expiredPixCharge;
+  const [confirmingPix, setConfirmingPix] = useState(false);
+  const confirmingPixRequest = useRef(false);
 
   // Estados dos Formulários
   const [nrClienteBusca, setNrClienteBusca] = useState('');
@@ -457,6 +489,11 @@ export function AdminReservas() {
   const [pagValor, setPagValor] = useState('');
   const [pagDesconto, setPagDesconto] = useState('');
   const [pagMetodo, setPagMetodo] = useState('');
+  const [pagamentoEmCurso, setPagamentoEmCurso] = useState(false);
+  const pagamentoManual = useRef<{ body: string; key: string; pending: boolean } | null>(null);
+  const descontoNumerico = pagDesconto ? parseCurrencyToFloat(pagDesconto) : 0;
+  const podeDescontar = user?.perfil === 'Administrador' || user?.perfil === 'Gerente';
+  const meioOnline = pagMetodo === 'Pix Online (Gateway)' || pagMetodo === 'Cartão (Maquineta Online)';
   const [pagData, setPagData] = useState('');
 
   const [estValor, setEstValor] = useState('');
@@ -488,10 +525,14 @@ export function AdminReservas() {
     setTimeout(() => setToast(null), 4000);
   };
 
-  const fetchGrade = useCallback(async () => {
-    const requestId = ++gradeRequest.current;
-    setLoading(true);
-    setGradeError('');
+  const fetchGrade = useCallback(async (background = false) => {
+    gradeRequest.current?.abort();
+    const request = new AbortController();
+    gradeRequest.current = request;
+    if (!background) {
+      setLoading(true);
+      setGradeError('');
+    }
     let start = selectedDate;
     let end = selectedDate;
 
@@ -503,44 +544,68 @@ export function AdminReservas() {
 
     try {
       const res = await fetch(`/api/reservas/grade?data_inicio=${start}&data_fim=${end}`, {
-        headers: {},
+        signal: request.signal,
+        cache: 'no-store',
       });
       if (!res.ok) throw new Error('Falha ao carregar agenda.');
       const json = await res.json();
-      if (requestId === gradeRequest.current) setGrade(json);
+      if (gradeRequest.current === request && !request.signal.aborted) {
+        setGrade(json);
+        setGradeError('');
+        return true;
+      }
     } catch (err) {
-      console.error('Erro ao buscar grade:', err);
-      if (requestId === gradeRequest.current) {
+      if (!background && gradeRequest.current === request && !request.signal.aborted) {
+        console.error('Erro ao buscar grade:', err);
         setGrade(null);
         setGradeError('Não foi possível carregar a agenda. Tente novamente.');
       }
     } finally {
-      if (requestId === gradeRequest.current) setLoading(false);
+      if (gradeRequest.current === request) {
+        gradeRequest.current = null;
+        setLoading(false);
+      }
     }
+    return false;
   }, [selectedDate, scope]);
 
   useEffect(() => {
-    if (activeModal !== 'pix-gateway' || !selectedReserva || !gatewayRef) return;
+    if (activeModal !== 'pix-gateway' || !pixCharge || pixCharge.expiresAt === null) return;
+    const expiryTimer = setTimeout(() => setExpiredPixCharge(pixCharge), Math.max(0, pixCharge.expiresAt - Date.now()));
+    return () => clearTimeout(expiryTimer);
+  }, [activeModal, pixCharge]);
 
-    const interval = setInterval(async () => {
+  useEffect(() => {
+    if (activeModal !== 'pix-gateway' || !selectedReserva || !pixCharge?.gatewayRef || pixCharge.manual) return;
+    let active = true;
+    let checking = false;
+
+    const checkStatus = async () => {
+      if (!active || checking) return;
+      checking = true;
       try {
-        const res = await fetch(`/api/pagamentos/gateway/status/${selectedReserva.id}`, { headers: {} });
+        const res = await fetch(`/api/pagamentos/gateway/status/${selectedReserva.id}?gateway_ref=${encodeURIComponent(pixCharge.gatewayRef)}`);
         if (res.ok) {
           const resData = await res.json();
-          if (resData.status_pagamento === 'Pago' || resData.status_pagamento === 'Parcial') {
-            showToast(`Pagamento Pix de R$ ${resData.total_pago?.toFixed(2)} verificado e confirmado!`, 'success');
+          if (active && resData.transacao_status === 'Pago') {
+            active = false;
+            showToast('Pagamento Pix confirmado no caixa!', 'success');
             setActiveModal(null);
             setSelectedReserva(null);
-            fetchGrade();
+            void fetchGrade();
           }
         }
       } catch (e) {
         console.error('Erro no polling do Pix:', e);
+      } finally {
+        checking = false;
       }
-    }, 3000);
+    };
 
-    return () => clearInterval(interval);
-  }, [activeModal, selectedReserva, gatewayRef, fetchGrade]);
+    void checkStatus();
+    const interval = setInterval(checkStatus, 3000);
+    return () => { active = false; clearInterval(interval); };
+  }, [activeModal, selectedReserva, pixCharge, fetchGrade]);
 
   useEffect(() => {
     const fetchGerais = async () => {
@@ -563,10 +628,63 @@ export function AdminReservas() {
   }, []);
 
   useEffect(() => {
-    fetchGrade();
+    void fetchGrade();
     setNrData(selectedDate);
     setBqData(selectedDate);
+    return () => {
+      gradeRequest.current?.abort();
+      gradeRequest.current = null;
+    };
   }, [selectedDate, scope, filterQuadraId, fetchGrade]);
+
+  useEffect(() => {
+    if (activityCursor === lastActivity.current) return;
+    let active = true;
+    let timer: number | undefined;
+    const refresh = async () => {
+      if (!gradeRequest.current && await fetchGrade(true)) {
+        if (active) lastActivity.current = activityCursor;
+        return;
+      }
+      if (active) timer = window.setTimeout(refresh, 5000);
+    };
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [activityCursor, fetchGrade]);
+
+  useEffect(() => {
+    if (!requestedDate || !Number.isSafeInteger(requestedReservation) || requestedReservation < 1) return;
+    setScope('diaria');
+    setFilterQuadraId('');
+    setSelectedDate(requestedDate);
+  }, [requestedDate, requestedReservation]);
+
+  useEffect(() => {
+    if (loading || scope !== 'diaria' || selectedDate !== requestedDate) return;
+    const reservation = grade?.reservas.find(item => item.id === requestedReservation && item.data_reserva === requestedDate);
+    if (!reservation) return;
+    setSelectedReserva(reservation);
+    setActiveModal('detalhe-reserva');
+    setSearchParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete('data');
+      next.delete('reserva');
+      return next;
+    }, { replace: true });
+  }, [grade, loading, requestedDate, requestedReservation, scope, selectedDate, setSearchParams]);
+
+  useEffect(() => {
+    if (activeModal !== 'detalhe-reserva') return;
+    setSelectedReserva(previous => {
+      const current = grade?.reservas.find(item => item.id === previous?.id);
+      return current && previous && (current.status !== previous.status || current.status_pagamento !== previous.status_pagamento
+        || current.valor_pago !== previous.valor_pago || current.valor_total !== previous.valor_total)
+        ? { ...previous, ...current } : previous;
+    });
+  }, [activeModal, grade]);
 
   useEffect(() => {
     const ativas = quadras.filter((q) => q.status === 'Ativa');
@@ -933,13 +1051,7 @@ export function AdminReservas() {
           };
 
           setSelectedReserva(novaReservaObj);
-          setPagValor(valPago.toFixed(2));
-          setGatewayRef(cobrancaJson.gateway_ref);
-          setQrCode(
-            cobrancaJson.qr_code ||
-              (cobrancaJson.qr_code_base64 ? `data:image/png;base64,${cobrancaJson.qr_code_base64}` : '')
-          );
-          setCopiaCola(cobrancaJson.copia_cola || '');
+          setPixCharge(pixChargeFromResponse(cobrancaJson, valPago));
           setActiveModal('pix-gateway');
           resetNrForm();
           fetchGrade();
@@ -1033,12 +1145,17 @@ export function AdminReservas() {
   };
 
   const handleConfirmarPagamento = async () => {
+    if (pagamentoManual.current?.pending) return;
     if (!selectedReserva || !pagValor || !pagMetodo) {
       showToast('Preencha os campos obrigatórios de pagamento.', 'error');
       return;
     }
 
     const valorNumerico = parseCurrencyToFloat(pagValor);
+    if (meioOnline && descontoNumerico > 0) {
+      showToast('Remova o desconto para iniciar uma cobrança online.', 'error');
+      return;
+    }
 
     if (pagMetodo === 'Pix Online (Gateway)') {
       try {
@@ -1058,12 +1175,7 @@ export function AdminReservas() {
           throw new Error(dataJson.error || 'Erro ao gerar cobrança Pix.');
         }
 
-        setGatewayRef(dataJson.gateway_ref);
-        setQrCode(
-          dataJson.qr_code ||
-            (dataJson.qr_code_base64 ? `data:image/png;base64,${dataJson.qr_code_base64}` : '')
-        );
-        setCopiaCola(dataJson.copia_cola || '');
+        setPixCharge(pixChargeFromResponse(dataJson, valorNumerico));
         setActiveModal('pix-gateway');
         showToast('Cobrança Pix Online gerada com sucesso!', 'success');
       } catch (e) {
@@ -1097,27 +1209,36 @@ export function AdminReservas() {
       return;
     }
 
+    const body = JSON.stringify({
+      reserva_id: selectedReserva.id, valor: valorNumerico, desconto: podeDescontar ? descontoNumerico : 0, metodo: pagMetodo,
+    });
+    if (pagamentoManual.current?.body !== body) {
+      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+      pagamentoManual.current = { body, key, pending: false };
+    }
+    const operation = pagamentoManual.current;
+    operation.pending = true;
+    setPagamentoEmCurso(true);
     try {
       const res = await fetch('/api/pagamentos', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          reserva_id: selectedReserva.id,
-          valor: valorNumerico,
-          desconto: pagDesconto ? parseCurrencyToFloat(pagDesconto) : 0,
-          metodo: pagMetodo,
-        }),
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': operation.key },
+        body,
       });
 
       const dataJson = await res.json();
       if (!res.ok) throw new Error(dataJson.error || 'Erro ao registrar pagamento');
 
+      pagamentoManual.current = null;
       showToast('Pagamento registrado com sucesso!', 'success');
       setActiveModal(null);
       setSelectedReserva(null);
       fetchGrade();
     } catch (e) {
       showToast(errorMessage(e), 'error');
+    } finally {
+      operation.pending = false;
+      setPagamentoEmCurso(false);
     }
   };
 
@@ -1339,7 +1460,7 @@ export function AdminReservas() {
     if (loading) {
       return <div className="p-8 text-center text-[#4F5550] text-sm">Carregando grade de quadras...</div>;
     }
-    if (gradeError) return <div role="alert" className="p-8 text-center text-sm">{gradeError} <button type="button" onClick={fetchGrade}>Recarregar agenda</button></div>;
+    if (gradeError) return <div role="alert" className="p-8 text-center text-sm">{gradeError} <button type="button" onClick={() => void fetchGrade()}>Recarregar agenda</button></div>;
     if (!grade || !grade.quadras || grade.quadras.length === 0) {
       return <div className="p-8 text-center text-[#4F5550] text-sm">Nenhuma quadra cadastrada ou ativa.</div>;
     }
@@ -1952,7 +2073,7 @@ export function AdminReservas() {
         {/* Painel Lateral de Reservas */}
         {scope !== 'semanal' && <div className="flex flex-col gap-[14px] w-full">
           {/* Próxima Reserva (Dark Pill Card) */}
-          {scope !== 'semanal' && <div role="region" aria-label="Próxima reserva" className="box-border w-full min-h-[164px] shrink-0 [box-shadow:0px_14px_30px_#07191525] flex flex-col gap-[8px] p-[20px] justify-between bg-[#071915] rounded-[24px] text-white">
+          <div role="region" aria-label="Próxima reserva" className="box-border w-full min-h-[164px] shrink-0 [box-shadow:0px_14px_30px_#07191525] flex flex-col gap-[8px] p-[20px] justify-between bg-[#071915] rounded-[24px] text-white">
             <div className="flex flex-col gap-[4px]">
               <div className="text-[13px] text-[#A7B6AE] font-[Inter,system-ui,sans-serif] font-normal">
                 Próxima reserva
@@ -2005,7 +2126,7 @@ export function AdminReservas() {
                 Detalhes
               </button>
             </div>}
-          </div>}
+          </div>
 
           {/* Alertas Operacionais (Atenção) */}
           <div className="box-border w-full min-h-[90px] shrink-0 flex flex-col gap-[6px] p-[18px] justify-start bg-[#FFFDF5] outline outline-1 outline-[#FFB545]/60 -outline-offset-1 rounded-[20px] shadow-xs">
@@ -2792,6 +2913,12 @@ export function AdminReservas() {
                   {formatCurrency(selectedReserva.valor_pago)}
                 </span>
               </div>
+              {!!selectedReserva.desconto && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px' }}>
+                  <span>Desconto aplicado</span>
+                  <strong>{formatCurrency(selectedReserva.desconto)}</strong>
+                </div>
+              )}
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: '13px', color: 'var(--muted)' }}>Saldo Devedor</span>
                 <span style={{ fontSize: '13px', color: 'var(--danger)', fontWeight: 600 }}>
@@ -2950,29 +3077,31 @@ export function AdminReservas() {
                     id="pag-valor"
                     placeholder="0,00"
                     value={pagValor}
+                    disabled={pagamentoEmCurso}
                     onChange={(e) => setPagValor(formatCurrencyInput(e.target.value))}
                     required
                   />
                 </div>
-                <div className="form-group">
+                {podeDescontar && <div className="form-group">
                   <label htmlFor="pag-desconto">Desconto (R$)</label>
                   <input
                     type="text"
                     id="pag-desconto"
                     placeholder="Opcional"
                     value={pagDesconto}
+                    disabled={meioOnline || pagamentoEmCurso}
                     onChange={(e) => setPagDesconto(formatCurrencyInput(e.target.value))}
                   />
-                </div>
+                </div>}
               </div>
 
               <div className="form-group">
                 <label htmlFor="pag-metodo">Método de pagamento *</label>
-                <select id="pag-metodo" value={pagMetodo} onChange={(e) => setPagMetodo(e.target.value)} required>
+                <select id="pag-metodo" value={pagMetodo} onChange={(e) => setPagMetodo(e.target.value)} disabled={pagamentoEmCurso} required>
                   <option value="">Selecione</option>
                   <option value="Pix">Pix (Manual)</option>
-                  <option value="Pix Online (Gateway)">Pix Online (Gateway)</option>
-                  <option value="Cartão (Maquineta Online)">Cartão (Maquineta Online)</option>
+                  <option value="Pix Online (Gateway)" disabled={descontoNumerico > 0}>Pix Online (Gateway)</option>
+                  <option value="Cartão (Maquineta Online)" disabled={descontoNumerico > 0}>Cartão (Maquineta Online)</option>
                   <option value="Dinheiro">Dinheiro</option>
                   <option value="Cartão de Crédito">Cartão de Crédito</option>
                   <option value="Cartão de Débito">Cartão de Débito</option>
@@ -2992,10 +3121,10 @@ export function AdminReservas() {
               </div>
             </div>
             <div className="modal-footer">
-              <button className="btn-ghost" onClick={() => setActiveModal('detalhe-reserva')}>
+              <button className="btn-ghost" disabled={pagamentoEmCurso} onClick={() => setActiveModal('detalhe-reserva')}>
                 Cancelar
               </button>
-              <button className="btn-primary" onClick={handleConfirmarPagamento}>
+              <button className="btn-primary" disabled={pagamentoEmCurso} onClick={handleConfirmarPagamento}>
                 Confirmar Pagamento
               </button>
             </div>
@@ -3005,12 +3134,13 @@ export function AdminReservas() {
 
       {/* MODAL: PIX GATEWAY */}
       <div className={`modal-overlay ${activeModal === 'pix-gateway' ? 'open' : ''}`}>
-        {selectedReserva && (
+        {activeModal === 'pix-gateway' && selectedReserva && pixCharge && (
           <div className="modal" style={{ maxWidth: '420px', textAlign: 'center' }}>
             <div className="modal-header">
               <h2 className="modal-title">Pagamento via Pix</h2>
               <button
                 className="modal-close"
+                disabled={confirmingPix}
                 onClick={() => {
                   setActiveModal(null);
                   setSelectedReserva(null);
@@ -3035,11 +3165,13 @@ export function AdminReservas() {
                 Reserva #{selectedReserva.id} &middot; <strong>{selectedReserva.cliente_nome}</strong> <br />
                 Valor da Cobrança:{' '}
                 <strong style={{ color: 'var(--paid)' }}>
-                  {pagValor ? `R$ ${pagValor}` : formatCurrency(selectedReserva.valor_total)}
+                  {formatCurrency(pixCharge.amount)}
                 </strong>
               </div>
 
-              {qrCode ? (
+              {pixExpired ? (
+                <p role="status">Este QR expirou. Aguarde a confirmação ou consulte a cobrança antes de tentar pagar.</p>
+              ) : pixCharge.qrCode ? (
                 <div
                   style={{
                     width: '180px',
@@ -3055,7 +3187,7 @@ export function AdminReservas() {
                   }}
                 >
                   <img
-                    src={qrCode}
+                    src={pixCharge.qrCode}
                     alt="QR Code Pix"
                     style={{ width: '100%', height: '100%', objectFit: 'contain' }}
                   />
@@ -3066,11 +3198,11 @@ export function AdminReservas() {
                 </div>
               )}
 
-              <p style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '14px' }}>
-                Apresente o QR Code acima para o cliente escanear no app do banco dele.
-              </p>
+              {!pixExpired && <p style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '14px' }}>
+                {pixCharge.manual ? 'Pix por chave. Confira o recebimento no banco antes de registrar.' : 'Apresente o QR Code ao cliente e aguarde a confirmação da cobrança.'}
+              </p>}
 
-              {copiaCola && (
+              {!pixExpired && pixCharge.copiaCola && (
                 <div style={{ width: '100%', textAlign: 'left', marginBottom: '16px' }}>
                   <label
                     style={{
@@ -3087,7 +3219,7 @@ export function AdminReservas() {
                     <input
                       type="text"
                       readOnly
-                      value={copiaCola}
+                      value={pixCharge.copiaCola}
                       style={{
                         flex: 1,
                         fontSize: '11px',
@@ -3102,7 +3234,7 @@ export function AdminReservas() {
                       type="button"
                       className="btn-ghost btn-sm"
                       onClick={() => {
-                        navigator.clipboard.writeText(copiaCola);
+                        navigator.clipboard.writeText(pixCharge.copiaCola);
                         showToast('Chave Pix copiada para a área de transferência!', 'success');
                       }}
                     >
@@ -3115,6 +3247,7 @@ export function AdminReservas() {
             <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
               <button
                 className="btn-ghost"
+                disabled={confirmingPix}
                 onClick={() => {
                   setActiveModal(null);
                   setSelectedReserva(null);
@@ -3122,30 +3255,37 @@ export function AdminReservas() {
               >
                 Fechar
               </button>
-              <button
+              {pixCharge.manual && <button
                 className="btn-primary"
+                disabled={confirmingPix}
                 onClick={async () => {
-                  if (!selectedReserva) return;
+                  if (confirmingPixRequest.current) return;
+                  confirmingPixRequest.current = true;
+                  setConfirmingPix(true);
                   try {
-                    const valNum = parseCurrencyToFloat(pagValor) || selectedReserva.valor_total;
                     const res = await fetch('/api/pagamentos', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ reserva_id: selectedReserva.id, valor: valNum, metodo: 'Pix' }),
+                      body: JSON.stringify({ reserva_id: selectedReserva.id, valor: pixCharge.amount, metodo: 'Pix' }),
                     });
-                    if (res.ok) {
-                      showToast('Pagamento confirmado manualmente com sucesso!', 'success');
-                      setActiveModal(null);
-                      setSelectedReserva(null);
-                      fetchGrade();
+                    if (!res.ok) {
+                      const body = await res.json();
+                      throw new Error(body.error || 'Falha ao registrar o recebimento Pix.');
                     }
+                    showToast('Pagamento confirmado manualmente com sucesso!', 'success');
+                    setActiveModal(null);
+                    setSelectedReserva(null);
+                    void fetchGrade();
                   } catch (err) {
                     showToast(errorMessage(err), 'error');
+                  } finally {
+                    confirmingPixRequest.current = false;
+                    setConfirmingPix(false);
                   }
                 }}
               >
                 Confirmar no Caixa
-              </button>
+              </button>}
             </div>
           </div>
         )}

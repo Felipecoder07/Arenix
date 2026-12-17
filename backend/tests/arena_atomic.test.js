@@ -58,7 +58,8 @@ it('cadastro público reverte arena quando a criação do usuário falha', async
   await db.runAsync("CREATE TRIGGER fail_registration BEFORE INSERT ON Usuarios WHEN NEW.email='nova@example.test' BEGIN SELECT RAISE(ABORT,'fixture'); END");
   const before = await count();
   try {
-    const response = await request(app).post('/api/auth/register').send({...body,arena_nome:'Nova Arena',perfil:'Administrador',senha:PASSWORD});
+    const plan = await db.getAsync("SELECT id, valor_mensal FROM PlanosSaaS WHERE nome='Basic'");
+    const response = await request(app).post('/api/auth/register').send({...body,arena_nome:'Nova Arena',perfil:'Administrador',senha:PASSWORD,trial_dias_confirmados:14,plano_id:plan.id,ciclo:'mensal',valor_confirmado_centavos:plan.valor_mensal});
     expect(response.status).toBe(500);
     expect(await count()).toBe(before);
   } finally { await db.runAsync('DROP TRIGGER fail_registration'); }
@@ -69,7 +70,8 @@ it('cadastro público sem trial reverte tudo se a fatura inicial falhar', async 
   await db.runAsync("CREATE TRIGGER fail_invoice BEFORE INSERT ON FaturasSaaS BEGIN SELECT RAISE(ABORT,'fixture'); END");
   const before = await count();
   try {
-    expect((await request(app).post('/api/auth/register').send({...body,perfil:'Administrador',senha:PASSWORD})).status).toBe(500);
+    const plan = await db.getAsync("SELECT id, valor_mensal FROM PlanosSaaS WHERE nome='Basic'");
+    expect((await request(app).post('/api/auth/register').send({...body,perfil:'Administrador',senha:PASSWORD,trial_dias_confirmados:0,plano_id:plan.id,ciclo:'mensal',valor_confirmado_centavos:plan.valor_mensal})).status).toBe(500);
     expect(await count()).toBe(before);
     expect(await db.getAsync('SELECT id FROM Usuarios WHERE email=?',[body.email])).toBeUndefined();
   } finally { await db.runAsync('DROP TRIGGER fail_invoice'); }

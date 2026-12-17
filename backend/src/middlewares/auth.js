@@ -1,14 +1,14 @@
 const { authenticate } = require('../services/sessionService');
 
-async function verificarStatusTenantEManutencao(db, user, originalUrl) {
+async function verificarStatusTenantEManutencao(db, user, originalUrl, method) {
   if (user.perfil === 'SuperAdmin' || !user.tenant_id) return null;
 
   try {
     const pathname = (originalUrl || '').split('?')[0];
     const isWhitelistedRoute = pathname.startsWith('/api/tenant/assinatura/') ||
-      ['/api/tenant/assinatura', '/api/auth/me', '/api/auth/logout'].includes(pathname);
+      ['/api/tenant/assinatura', '/api/auth/me', '/api/auth/logout', '/api/arenas/encerramento'].includes(pathname);
 
-    const arena = await db.getAsync('SELECT status FROM Arenas WHERE id = ?', [user.tenant_id]);
+    const arena = await db.getAsync('SELECT status, assinatura_encerra_em FROM Arenas WHERE id = ?', [user.tenant_id]);
     if (!arena || arena.status === -1) {
       return { 
         status: 403, 
@@ -16,6 +16,28 @@ async function verificarStatusTenantEManutencao(db, user, originalUrl) {
       };
     }
 
+    const closing = require('../services/arenaClosureService');
+    const closure = await closing.find(user.tenant_id);
+    if (closure) {
+      const owner = user.id === closure.usuario_id;
+      const closureRoute = ['/api/arenas/encerramento', '/api/arenas/encerramento/historico'].includes(pathname)
+        || /^\/api\/arenas\/encerramento\/reservas\/\d+\/estorno$/.test(pathname);
+      const billingRead = method === 'GET' && /^\/api\/tenant\/assinatura\/(plano|faturas(?:\/\d+\/recibo)?)$/.test(pathname);
+      const session = ['/api/auth/me', '/api/auth/logout'].includes(pathname);
+      const athlete = user.perfil === 'Cliente' && pathname.startsWith('/api/public/');
+      if (closing.reachedCutoff(closure)) {
+        if (session || athlete || (owner && (closureRoute || billingRead))) return null;
+        return { status: 403, body: { error: 'A operação desta arena foi encerrada.', blocked: true } };
+      }
+      if (pathname.startsWith('/api/pagamentos/gateway/') && (method !== 'GET' || /\/(oauth\/url|pix\/[^/]+)$/.test(pathname))) {
+        return { status: 403, body: { error: 'A arena está em encerramento. Novas cobranças e conexões estão suspensas.', blocked: true } };
+      }
+    }
+
+    const assinaturaEncerrada = arena.assinatura_encerra_em && arena.assinatura_encerra_em <= require('../utils/dateUtils').getTodayString();
+    if (assinaturaEncerrada && !isWhitelistedRoute) {
+      return { status: 403, body: { error: 'A assinatura desta arena foi encerrada. Consulte as faturas em Assinatura.', blocked: true } };
+    }
     if (arena.status === 0 && !isWhitelistedRoute) {
       return { 
         status: 403, 
@@ -44,7 +66,10 @@ async function verificarStatusTenantEManutencao(db, user, originalUrl) {
 const verifyToken = async (req, res, next) => {
   try {
     req.user = await authenticate(req);
-    const checkResult = await verificarStatusTenantEManutencao(require('../config/database'), req.user, req.originalUrl);
+    if (req.authSession.account_only && !['/api/auth/logout'].includes(req.originalUrl.split('?')[0])) {
+      return res.status(403).json({ error: 'Esta sessão é exclusiva de Minha conta.' });
+    }
+    const checkResult = await verificarStatusTenantEManutencao(require('../config/database'), req.user, req.originalUrl, req.method);
     if (checkResult) return res.status(checkResult.status).json(checkResult.body);
     next();
   } catch (error) {

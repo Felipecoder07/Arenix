@@ -3,7 +3,8 @@ const db = require('../src/config/database');
 
 async function main() {
   try {
-    require('../src/config/init_db')();
+    await db.ready;
+    await require('../src/config/init_db')();
     await require('../src/config/securitySchema').ensureSecuritySchema(db);
     const result = await require('../src/services/bootstrapMasterService').bootstrapMaster(db);
     console.log('Inicializacao Master:', result);

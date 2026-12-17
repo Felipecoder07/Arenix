@@ -1,6 +1,7 @@
 const db=require('../config/database');
 const {ensureSecuritySchema}=require('../config/securitySchema');
 const {cents,httpError}=require('../utils/security');
+const { recordActivity } = require('./arenaActivityService');
 async function recompute(reservationId) {
   const row=await db.getAsync('SELECT r.*,COALESCE((SELECT SUM(p.valor) FROM Pagamentos p WHERE p.reserva_id=r.id),0) AS paid FROM Reservas r WHERE id=?',[reservationId]);
   if(!row) throw httpError(404,'Reserva não encontrada.');
@@ -20,6 +21,30 @@ async function scopeReservations(reserva) {
   const members=await rows;
   if(members.some(row=>Number(row.cliente_id)!==Number(reserva.cliente_id))) throw httpError(409,'Grupo inconsistente. Solicite revisão da arena.');
   return members;
+}
+async function pixBalanceCents(reserva) {
+  const members = await db.allAsync(`
+    SELECT r.cliente_id, r.status, r.status_pagamento, r.valor_total,
+           COALESCE(SUM(p.valor), 0) AS paid, COUNT(p.id) AS payment_count
+    FROM Reservas anchor
+    JOIN Reservas r ON r.tenant_id=anchor.tenant_id
+      AND (r.id=anchor.id OR (NULLIF(anchor.grupo_id, '') IS NOT NULL AND r.grupo_id=anchor.grupo_id))
+    LEFT JOIN Pagamentos p ON p.reserva_id=r.id
+    WHERE anchor.id=? AND anchor.tenant_id=? AND anchor.cliente_id IS ?
+      AND NULLIF(anchor.grupo_id, '') IS ?
+    GROUP BY r.id
+  `, [reserva.id, reserva.tenant_id, reserva.cliente_id, reserva.grupo_id || null]);
+  if (!members.length || members.some(row => row.cliente_id !== reserva.cliente_id)) return null;
+
+  let balance = 0;
+  for (const row of members) {
+    if (['Cancelada', 'Cancelamento pendente'].includes(row.status)) continue;
+    if (row.status_pagamento === 'Pago' && row.payment_count === 0) continue;
+    if (!Number.isSafeInteger(row.valor_total) || row.valor_total < 0 ||
+        !Number.isSafeInteger(row.paid) || row.paid < 0) return null;
+    balance += Math.max(0, row.valor_total - row.paid);
+  }
+  return Number.isSafeInteger(balance) ? balance : null;
 }
 async function settle(gatewayRef,payload={}) {
   await ensureSecuritySchema(db);
@@ -41,13 +66,13 @@ async function settle(gatewayRef,payload={}) {
     await db.runAsync("UPDATE TransacoesGateway SET status='Pago',atualizado_em=CURRENT_TIMESTAMP WHERE id=?",[tx.id]);
     await db.runAsync("UPDATE PaymentIntents SET state='paid',updated=? WHERE gateway_ref=?",[Date.now(),gatewayRef]);
     let left=amount;
+    const method=tx.metodo==='Cartao'?'Cartão de Crédito Online':tx.metodo==='Maquineta'?'Cartão (Maquineta)':'Pix Online';
     for(const r of reservations) {
       if(r.status==='Cancelada') await db.runAsync('INSERT OR IGNORE INTO BookingCancellations(reserva_id,reason,created) VALUES(?,?,?)',[r.id,'Pagamento após cancelamento',Date.now()]);
       const paid=await db.getAsync('SELECT COALESCE(SUM(valor),0) AS total FROM Pagamentos WHERE reserva_id=?',[r.id]);
       const allocation=Math.min(left,Math.max(0,r.valor_total-paid.total));
       if(allocation>0) {
         await db.runAsync('INSERT INTO PaymentAllocations(gateway_ref,reserva_id,amount_cents) VALUES(?,?,?)',[gatewayRef,r.id,allocation]);
-        const method=tx.metodo==='Cartao'?'Cartão de Crédito Online':tx.metodo==='Maquineta'?'Cartão (Maquineta)':'Pix Online';
         await db.runAsync('INSERT INTO Pagamentos(reserva_id,valor,metodo,registrado_por) VALUES(?,?,?,NULL)',[r.id,allocation,method]);
         left-=allocation;
       }
@@ -59,6 +84,8 @@ async function settle(gatewayRef,payload={}) {
     }
     await db.runAsync("UPDATE TransacoesGateway SET status='Pago',atualizado_em=CURRENT_TIMESTAMP WHERE id=?",[tx.id]);
     await db.runAsync("UPDATE PaymentIntents SET state='paid',updated=? WHERE gateway_ref=?",[Date.now(),gatewayRef]);
+    if (amount > 0) await recordActivity({ tenantId: reserva.tenant_id, reservationId: reserva.id,
+      kind: 'payment', sourceKey: `gateway:${gatewayRef}`, amount, method });
     return {status:'success',reserva_id:tx.reserva_id};
   });
 }
@@ -73,7 +100,9 @@ async function reverse(gatewayRef,refundedAmount) {
     const already=previous?Number(previous.response_json):0;
     if(desired<=already) return;
     let remaining=desired-already;
-    const allocations=await db.allAsync('SELECT * FROM PaymentAllocations WHERE gateway_ref=? ORDER BY reserva_id DESC',[gatewayRef]);
+    const allocations=await db.allAsync(`SELECT p.* FROM PaymentAllocations p WHERE p.gateway_ref=?
+      ORDER BY EXISTS (SELECT 1 FROM ArenaClosureReservations c WHERE c.reserva_id=p.reserva_id) DESC,
+        p.reserva_id DESC`,[gatewayRef]);
     const unallocated=Math.max(0,credit.amount_cents-already-allocations.reduce((sum,a)=>sum+a.amount_cents,0));
     remaining=Math.max(0,remaining-unallocated);
     for(const a of allocations) {
@@ -88,4 +117,4 @@ async function reverse(gatewayRef,refundedAmount) {
     if(desired===credit.amount_cents) await db.runAsync("UPDATE TransacoesGateway SET status='Estornado' WHERE gateway_ref=?",[gatewayRef]);
   });
 }
-module.exports={settle,recompute,scopeReservations,reverse};
+module.exports={settle,recompute,scopeReservations,pixBalanceCents,reverse};

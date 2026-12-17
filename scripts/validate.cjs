@@ -1,6 +1,7 @@
 const { spawnSync, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { suites } = require('../tests/suites.cjs');
 
 const root = path.resolve(__dirname, '..');
 const npmCli = process.env.npm_execpath;
@@ -12,14 +13,14 @@ if (!npmCli || !fs.existsSync(npmCli)) {
 const startedAt = new Date().toISOString();
 const reportDir = path.join(root, 'artifacts', 'homologacao', startedAt.replace(/[:.]/g, '-'));
 fs.mkdirSync(reportDir, { recursive: true });
+const testSteps = Object.values(suites).map(({ name, directory, script }) => [name, directory, script]);
 const steps = [
-  ['backend-tests', 'backend', 'test'],
-  ['frontend-tests', 'frontend', 'test'],
-  ['cliente-tests', 'tela cliente', 'test'],
+  ...testSteps,
   ['frontend-types', 'frontend', 'typecheck'],
   ['cliente-types', 'tela cliente', 'typecheck'],
   ['frontend-build', 'frontend', 'build'],
-  ['cliente-build', 'tela cliente', 'build'],
+  ['cliente-build', 'tela cliente', 'build', ['--', '--base=/athlete/']],
+  ['deploy-smoke', '.', 'test:deploy'],
   ['frontend-lint', 'frontend', 'lint'],
   ['cliente-lint', 'tela cliente', 'lint'],
   ['public-assets', '.', 'check:public']
@@ -39,19 +40,19 @@ const summaryPath = path.join(reportDir, 'summary.json');
 const saveReport = () => fs.writeFileSync(summaryPath, JSON.stringify(report, null, 2) + '\n');
 saveReport();
 
-for (const [name, project, script] of steps) {
+for (const [name, project, script, args = []] of steps) {
   console.log(`Executando ${name}...`);
   const start = Date.now();
   const log = path.join(reportDir, `${name}.log`);
   const fd = fs.openSync(log, 'w');
   let result;
   try {
-    result = spawnSync(process.execPath, [npmCli, 'run', script, '--prefix', project], {
+    result = spawnSync(process.execPath, [npmCli, 'run', script, '--prefix', project, ...args], {
       cwd: root,
       env: {
         ...process.env,
         FORCE_COLOR: '0',
-        ...(script === 'test' ? { NODE_ENV: 'test', EMAIL_USER: '', EMAIL_PASS: '' } : {})
+        ...(testSteps.some(([step]) => step === name) ? { NODE_ENV: 'test', EMAIL_USER: '', EMAIL_PASS: '' } : {})
       },
       stdio: ['ignore', fd, fd],
       timeout: 10 * 60 * 1000,

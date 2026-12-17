@@ -1,10 +1,9 @@
 const logger = require('../utils/safeLogger').forModule('init_db');
 const db = require('./database');
 
-const initDb = () => {
-  db.serialize(() => {
+const queueSchema = (run, get, all) => {
     // Tabela Arenas (Empresas/Locais)
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS Arenas (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         nome TEXT NOT NULL,
@@ -23,16 +22,16 @@ const initDb = () => {
       )
     `);
 
-    db.run("ALTER TABLE Arenas ADD COLUMN horario_abertura TEXT DEFAULT '06:00'", () => {});
-    db.run("ALTER TABLE Arenas ADD COLUMN horario_fechamento TEXT DEFAULT '23:00'", () => {});
-    db.run("ALTER TABLE Arenas ADD COLUMN chave_pix TEXT", () => {});
-    db.run("ALTER TABLE Arenas ADD COLUMN titular_pix TEXT", () => {});
-    db.run("ALTER TABLE Arenas ADD COLUMN cidade_pix TEXT DEFAULT 'SAO PAULO'", () => {});
-    db.run("ALTER TABLE Arenas ADD COLUMN pix_checkout_mode TEXT DEFAULT 'auto'", () => {});
-    db.run("ALTER TABLE Arenas ADD COLUMN foto_capa TEXT", () => {});
+    run("ALTER TABLE Arenas ADD COLUMN horario_abertura TEXT DEFAULT '06:00'");
+    run("ALTER TABLE Arenas ADD COLUMN horario_fechamento TEXT DEFAULT '23:00'");
+    run("ALTER TABLE Arenas ADD COLUMN chave_pix TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN titular_pix TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN cidade_pix TEXT DEFAULT 'SAO PAULO'");
+    run("ALTER TABLE Arenas ADD COLUMN pix_checkout_mode TEXT DEFAULT 'auto'");
+    run("ALTER TABLE Arenas ADD COLUMN foto_capa TEXT");
 
     // Tabela Usuarios (Admin, Gerente, Recepcionista)
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS Usuarios (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id INTEGER,
@@ -50,7 +49,7 @@ const initDb = () => {
     `);
 
     // Tabela SessoesAtivas
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS SessoesAtivas (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         usuario_id INTEGER NOT NULL,
@@ -64,14 +63,14 @@ const initDb = () => {
     `);
 
     // Migração automática e atualização de 2FA
-    db.run("ALTER TABLE Usuarios ADD COLUMN two_factor_secret TEXT", () => {});
+    run("ALTER TABLE Usuarios ADD COLUMN two_factor_secret TEXT");
 
     // Migrações para recuperação de senha
-    db.run("ALTER TABLE Usuarios ADD COLUMN reset_password_token TEXT", (err) => {});
-    db.run("ALTER TABLE Usuarios ADD COLUMN reset_password_expires DATETIME", (err) => {});
+    run("ALTER TABLE Usuarios ADD COLUMN reset_password_token TEXT");
+    run("ALTER TABLE Usuarios ADD COLUMN reset_password_expires DATETIME");
 
     // Tabela Clientes (sem restrição UNIQUE global no e-mail/cpf para suporte multiarena)
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS Clientes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id INTEGER NOT NULL DEFAULT 1,
@@ -86,12 +85,12 @@ const initDb = () => {
     `);
 
     // Migração automática: adiciona colunas em Clientes se não existirem
-    db.run("ALTER TABLE Clientes ADD COLUMN ativo INTEGER DEFAULT 1", () => {});
-    db.run("ALTER TABLE Clientes ADD COLUMN avatar_url TEXT", () => {});
+    run("ALTER TABLE Clientes ADD COLUMN ativo INTEGER DEFAULT 1");
+    run("ALTER TABLE Clientes ADD COLUMN avatar_url TEXT");
 
 
     // Tabela Quadras
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS Quadras (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id INTEGER DEFAULT 1,
@@ -106,10 +105,10 @@ const initDb = () => {
     `);
 
     // Migração automática: adiciona modalidades em Quadras se não existir
-    db.run("ALTER TABLE Quadras ADD COLUMN modalidades TEXT DEFAULT '[\"Beach Tennis\", \"Vôlei de Praia\", \"Futevôlei\"]'", () => {});
+    run("ALTER TABLE Quadras ADD COLUMN modalidades TEXT DEFAULT '[\"Beach Tennis\", \"Vôlei de Praia\", \"Futevôlei\"]'");
 
     // Tabela Reservas
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS Reservas (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id INTEGER DEFAULT 1,
@@ -131,14 +130,14 @@ const initDb = () => {
       )
     `);
 
-    db.run("ALTER TABLE Reservas ADD COLUMN codigo_validacao_cancelamento TEXT", () => {});
-    db.run("ALTER TABLE Reservas ADD COLUMN grupo_id TEXT", () => {});
-    db.run("ALTER TABLE Reservas ADD COLUMN esporte TEXT DEFAULT 'Geral'", () => {});
-    db.run("ALTER TABLE Reservas ADD COLUMN pix_checkout_mode TEXT", () => {});
-    db.run("ALTER TABLE Reservas ADD COLUMN pix_copia_cola TEXT", () => {});
+    run("ALTER TABLE Reservas ADD COLUMN codigo_validacao_cancelamento TEXT");
+    run("ALTER TABLE Reservas ADD COLUMN grupo_id TEXT");
+    run("ALTER TABLE Reservas ADD COLUMN esporte TEXT DEFAULT 'Geral'");
+    run("ALTER TABLE Reservas ADD COLUMN pix_checkout_mode TEXT");
+    run("ALTER TABLE Reservas ADD COLUMN pix_copia_cola TEXT");
 
     // Tabela Pagamentos
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS Pagamentos (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         reserva_id INTEGER NOT NULL,
@@ -152,7 +151,7 @@ const initDb = () => {
     `);
 
     // Tabela TransacoesGateway
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS TransacoesGateway (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         reserva_id INTEGER NOT NULL,
@@ -167,7 +166,7 @@ const initDb = () => {
     `);
 
     // Tabela Bloqueios
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS Bloqueios (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         quadra_id INTEGER NOT NULL,
@@ -183,7 +182,7 @@ const initDb = () => {
     `);
 
     // Tabela Motivos de Cancelamento
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS MotivosCancelamento (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id INTEGER,
@@ -194,7 +193,7 @@ const initDb = () => {
     `);
 
     // Logs Auditoria (Imutáveis)
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS LogsAuditoria (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id INTEGER,
@@ -208,7 +207,7 @@ const initDb = () => {
     `);
 
     // Tabela de Comunicados/Banners do SaaS
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS ComunicadosSaaS (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         mensagem TEXT NOT NULL,
@@ -218,20 +217,11 @@ const initDb = () => {
         expira_em DATETIME NOT NULL,
         ativo INTEGER DEFAULT 1
       )
-    `, () => {
-      // Seedeando dados padrão para preencher a listagem inicialmente
-      db.get('SELECT COUNT(*) as count FROM ComunicadosSaaS', (err, row) => {
-        if (row && row.count === 0) {
-          db.run("INSERT INTO ComunicadosSaaS (mensagem, destino, canal, expira_em, ativo) VALUES ('Manutenção programada neste sábado das 02h às 04h.', 'all', 'alerta', datetime('now', '+3 days'), 1)");
-          // Associa um comunicado real à primeira Arena (ID 1)
-          db.run("INSERT INTO ComunicadosSaaS (mensagem, destino, canal, expira_em, ativo) VALUES ('Novo relatório de ocupação disponível no painel.', '1', 'email', datetime('now', '+7 days'), 1)");
-        }
-      });
-    });
+    `);
 
-    db.run("ALTER TABLE ComunicadosSaaS ADD COLUMN agendado_em TEXT", () => {});
-    db.run("ALTER TABLE ComunicadosSaaS ADD COLUMN estado TEXT NOT NULL DEFAULT 'publicado'", () => {});
-    db.run(`CREATE TABLE IF NOT EXISTS ComunicadoEntregas (
+    run("ALTER TABLE ComunicadosSaaS ADD COLUMN agendado_em TEXT");
+    run("ALTER TABLE ComunicadosSaaS ADD COLUMN estado TEXT NOT NULL DEFAULT 'publicado'");
+    run(`CREATE TABLE IF NOT EXISTS ComunicadoEntregas (
       comunicado_id INTEGER NOT NULL REFERENCES ComunicadosSaaS(id),
       email TEXT NOT NULL, estado TEXT NOT NULL DEFAULT 'pendente',
       PRIMARY KEY (comunicado_id, email)
@@ -240,7 +230,7 @@ const initDb = () => {
     // --- MÓDULO SAAS (BILLING) ---
 
     // Planos do SaaS
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS PlanosSaaS (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         nome TEXT NOT NULL,
@@ -253,16 +243,16 @@ const initDb = () => {
     `);
 
     // População Inicial de Planos Default
-    db.get('SELECT COUNT(*) as count FROM PlanosSaaS', (err, row) => {
+    get('SELECT COUNT(*) as count FROM PlanosSaaS', (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO PlanosSaaS (nome, max_quadras, max_usuarios, valor_mensal, valor_anual) VALUES ('Basic', 2, 3, 4999, 3999)");
-        db.run("INSERT INTO PlanosSaaS (nome, max_quadras, max_usuarios, valor_mensal, valor_anual) VALUES ('Pro', 5, 10, 7999, 6399)");
-        db.run("INSERT INTO PlanosSaaS (nome, max_quadras, max_usuarios, valor_mensal, valor_anual) VALUES ('Enterprise', 999, 999, 49990, 39990)");
+        run("INSERT INTO PlanosSaaS (nome, max_quadras, max_usuarios, valor_mensal, valor_anual) VALUES ('Basic', 2, 3, 4999, 3999)");
+        run("INSERT INTO PlanosSaaS (nome, max_quadras, max_usuarios, valor_mensal, valor_anual) VALUES ('Pro', 5, 10, 7999, 6399)");
+        run("INSERT INTO PlanosSaaS (nome, max_quadras, max_usuarios, valor_mensal, valor_anual) VALUES ('Enterprise', 999, 999, 49990, 39990)");
       }
     });
 
     // Faturas Mensais do SaaS
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS FaturasSaaS (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tenant_id INTEGER NOT NULL,
@@ -284,7 +274,7 @@ const initDb = () => {
     `);
 
     // Configurações Globais do SaaS
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS ConfiguracoesSaaS (
         chave TEXT PRIMARY KEY,
         valor TEXT NOT NULL,
@@ -293,32 +283,32 @@ const initDb = () => {
     `);
 
     // Configuração Default
-    db.get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'dias_tolerancia_bloqueio'", (err, row) => {
+    get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'dias_tolerancia_bloqueio'", (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('dias_tolerancia_bloqueio', '5')");
+        run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('dias_tolerancia_bloqueio', '5')");
       }
     });
-    db.get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'dias_trial'", (err, row) => {
+    get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'dias_trial'", (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('dias_trial', '14')");
+        run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('dias_trial', '14')");
       }
     });
-    db.get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'manutencao_ativa'", (err, row) => {
+    get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'manutencao_ativa'", (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('manutencao_ativa', '0')");
+        run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('manutencao_ativa', '0')");
       }
     });
-    db.get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'manutencao_mensagem'", (err, row) => {
+    get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'manutencao_mensagem'", (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('manutencao_mensagem', 'Estamos em manutenção programada. Voltamos em instantes.')");
+        run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('manutencao_mensagem', 'Estamos em manutenção programada. Voltamos em instantes.')");
       }
     });
 
     // Access Token pessoal do Master para RECEBER pagamentos das mensalidades das arenas
     // DIFERENTE do Client ID/Secret (que são para OAuth dos tenants)
-    db.get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'mp_master_access_token'", (err, row) => {
+    get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'mp_master_access_token'", (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('mp_master_access_token', '')");
+        run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('mp_master_access_token', '')");
       }
     });
 
@@ -326,37 +316,37 @@ const initDb = () => {
     // a leitura de MERCADO_PAGO_WEBHOOK_SECRET em uma instalação nova.
 
     // Dias de tolerância antes de limpar cadastros fantasma (nunca pagaram)
-    db.get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'dias_abandono_cadastro'", (err, row) => {
+    get("SELECT COUNT(*) as count FROM ConfiguracoesSaaS WHERE chave = 'dias_abandono_cadastro'", (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('dias_abandono_cadastro', '7')");
+        run("INSERT INTO ConfiguracoesSaaS (chave, valor) VALUES ('dias_abandono_cadastro', '7')");
       }
     });
 
     // Seed de Motivos de Cancelamento Globais (tenant_id = NULL ou 0)
-    db.get("SELECT COUNT(*) as count FROM MotivosCancelamento WHERE tenant_id IS NULL OR tenant_id = 0", (err, row) => {
+    get("SELECT COUNT(*) as count FROM MotivosCancelamento WHERE tenant_id IS NULL OR tenant_id = 0", (err, row) => {
       if (row && row.count === 0) {
-        db.run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Preço muito alto')", () => {});
-        db.run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Mudei de sistema')", () => {});
-        db.run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Arena fechou')", () => {});
-        db.run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Falta de recursos')", () => {});
+        run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Preço muito alto')");
+        run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Mudei de sistema')");
+        run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Arena fechou')");
+        run("INSERT INTO MotivosCancelamento (tenant_id, motivo) VALUES (NULL, 'Falta de recursos')");
       }
     });
 
     // Migrações em Arenas (Tratando erro caso colunas já existam)
-    db.run("ALTER TABLE Arenas ADD COLUMN plano_id INTEGER REFERENCES PlanosSaaS(id)", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE Arenas ADD COLUMN dia_vencimento INTEGER DEFAULT 10", (err) => {
+    run("ALTER TABLE Arenas ADD COLUMN plano_id INTEGER REFERENCES PlanosSaaS(id)");
+    run("ALTER TABLE Arenas ADD COLUMN dia_vencimento INTEGER DEFAULT 10", (err) => {
       // Se não deu erro ao adicionar a coluna (foi adicionada agora), seta o plano 1 para todos
       if (!err) {
-        db.run("UPDATE Arenas SET plano_id = 1 WHERE plano_id IS NULL");
+        run("UPDATE Arenas SET plano_id = 1 WHERE plano_id IS NULL AND EXISTS (SELECT 1 FROM PlanosSaaS WHERE id = 1)");
       }
     });
-    db.run("ALTER TABLE Arenas ADD COLUMN gateway_device_id TEXT", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE Arenas ADD COLUMN gateway_access_token TEXT", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE Arenas ADD COLUMN gateway_public_key TEXT", (err) => { /* ignora se já existir */ });
+    run("ALTER TABLE Arenas ADD COLUMN gateway_device_id TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN gateway_access_token TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN gateway_public_key TEXT");
     
     // Migração da Coluna Slug Único para Links Públicos
-    db.run("ALTER TABLE Arenas ADD COLUMN slug TEXT", () => {
-      db.all("SELECT id, nome FROM Arenas WHERE slug IS NULL OR slug = ''", (err, rows) => {
+    run("ALTER TABLE Arenas ADD COLUMN slug TEXT", () => {
+      all("SELECT id, nome FROM Arenas WHERE slug IS NULL OR slug = ''", (err, rows) => {
         if (rows && rows.length > 0) {
           rows.forEach(r => {
             const clean = (r.nome || '')
@@ -365,34 +355,46 @@ const initDb = () => {
               .replace(/[^a-z0-9]+/g, '-')
               .replace(/^-+|-+$/g, '');
             const slug = clean || `arena-${r.id}`;
-            db.run("UPDATE Arenas SET slug = ? WHERE id = ?", [slug, r.id]);
+            run("UPDATE Arenas SET slug = ? WHERE id = ?", [slug, r.id]);
           });
         }
       });
     });
-    db.run("ALTER TABLE Arenas ADD COLUMN fuso_horario TEXT DEFAULT 'America/Sao_Paulo'", (err) => { /* ignora se já existir */ });
+    run("ALTER TABLE Arenas ADD COLUMN fuso_horario TEXT DEFAULT 'America/Sao_Paulo'");
     // trial_expira_em: data em que o período de trial da arena encerra.
     // NULL = arena nunca teve trial ou trial foi encerrado manualmente.
     // Enquanto trial_expira_em > date('now'), o cron não gera fatura para esta arena.
-    db.run("ALTER TABLE Arenas ADD COLUMN trial_expira_em DATE", (err) => { /* ignora se já existir */ });
+    run("ALTER TABLE Arenas ADD COLUMN trial_expira_em DATE");
 
-    db.run("ALTER TABLE Arenas ADD COLUMN ciclo_cobranca TEXT DEFAULT 'mensal'", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE Arenas ADD COLUMN motivo_bloqueio TEXT", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE Arenas ADD COLUMN fatura_plano_pendente_id INTEGER", (err) => { /* ignora se já existir */ });
+    run("ALTER TABLE Arenas ADD COLUMN ciclo_cobranca TEXT DEFAULT 'mensal'");
+    run("ALTER TABLE Arenas ADD COLUMN motivo_bloqueio TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN assinatura_encerra_em DATE");
+    run("ALTER TABLE Arenas ADD COLUMN assinatura_cancelada_em TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN fatura_plano_pendente_id INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_id INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_ciclo TEXT");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_inicio DATE");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_valor INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_fatura_id INTEGER");
+    run("ALTER TABLE Arenas ADD COLUMN plano_agendado_impedimento TEXT");
 
     // Migrações de FaturasSaaS — adiciona colunas de Pix para bancos existentes (idempotentes)
     // Nota: SQLite não suporta UNIQUE em ALTER TABLE ADD COLUMN; unicidade garantida pela lógica da aplicação.
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN gateway_ref TEXT", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN copia_cola TEXT", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN qr_expira_em DATETIME", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN metodo_pagamento TEXT", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN ciclo TEXT DEFAULT 'mensal'", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN descricao TEXT", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN periodo_fim DATE", (err) => { /* ignora se já existir */ });
-    db.run("ALTER TABLE FaturasSaaS ADD COLUMN gateway_estornado_ref TEXT", (err) => { /* ignora se já existir */ });
+    run("ALTER TABLE FaturasSaaS ADD COLUMN gateway_ref TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN copia_cola TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN qr_expira_em DATETIME");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN metodo_pagamento TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN ciclo TEXT DEFAULT 'mensal'");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN descricao TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN periodo_fim DATE");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN ajuste_plano TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN ajuste_valido_ate DATE");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN cobertura_substituida_em DATE");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN gateway_estornado_ref TEXT");
+    run("ALTER TABLE FaturasSaaS ADD COLUMN cancelada_por_encerramento INTEGER NOT NULL DEFAULT 0");
     
     // Tabelas para fluxo OAuth Seguro
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS OAuthStates (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         state TEXT UNIQUE NOT NULL,
@@ -405,7 +407,7 @@ const initDb = () => {
       )
     `);
 
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS ClientMemberships (
         cliente_id INTEGER NOT NULL,
         tenant_id INTEGER NOT NULL,
@@ -419,7 +421,7 @@ const initDb = () => {
       )
     `);
 
-    db.run(`
+    run(`
       CREATE TABLE IF NOT EXISTS OAuthCodesUsados (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         code TEXT UNIQUE NOT NULL,
@@ -428,8 +430,65 @@ const initDb = () => {
       )
     `);
 
-    logger.log('Tabelas base criadas com sucesso!');
-  });
 };
+
+let initialization;
+
+function initDb() {
+  if (initialization) return initialization;
+
+  initialization = new Promise((resolve, reject) => {
+    let pending = 1;
+    let firstError;
+    const finish = () => {
+      if (--pending > 0) return;
+      if (firstError) reject(firstError);
+      else resolve();
+    };
+
+    // Count nested seed and migration queries as well as the initial DDL.
+    const track = method => (sql, ...args) => {
+      const callback = typeof args.at(-1) === 'function' ? args.pop() : undefined;
+      pending++;
+      try {
+        db[method](sql, ...args, (error, row) => {
+          const duplicateColumn = method === 'run' && /^ALTER TABLE /i.test(sql)
+            && error?.code === 'SQLITE_ERROR' && /duplicate column name/i.test(error.message);
+          if (error && !duplicateColumn) firstError ||= error;
+          try {
+            callback?.(error, row);
+          } catch (failure) {
+            firstError ||= failure;
+          } finally {
+            finish();
+          }
+        });
+      } catch (error) {
+        firstError ||= error;
+        finish();
+      }
+    };
+
+    try {
+      db.serialize(() => queueSchema(track('run'), track('get'), track('all')));
+    } catch (error) {
+      firstError ||= error;
+    } finally {
+      finish();
+    }
+  });
+
+  // Older local callers enqueue their own queries immediately after initDb().
+  // Keep the original promise available to callers that need to await readiness.
+  const ready = initialization;
+  ready.then(() => {
+    initialization = undefined;
+    logger.log('Tabelas base criadas com sucesso!');
+  }, error => {
+    initialization = undefined;
+    logger.error(error);
+  });
+  return ready;
+}
 
 module.exports = initDb;

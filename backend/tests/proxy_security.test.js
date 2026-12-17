@@ -27,13 +27,22 @@ it('rejects direct access from a socket peer outside the proxy allowlist', async
   app.get('/', (req, res) => res.sendStatus(200));
   expect((await request(app).get('/').set('X-Forwarded-For', '10.10.10.10')).status).toBe(403);
 });
-it('changing untrusted tenant/IP headers cannot reset the login limit', async () => {
+it('changing untrusted tenant/IP headers cannot reset the aggregate login limit', async () => {
   vi.stubEnv('NODE_ENV', 'development');
   const app = express();
   configureProxy(app, {});
-  app.post('/login', require('../src/middlewares/rateLimiter').loginLimiter, (req, res) => res.sendStatus(401));
-  for (let i = 0; i < 10; i++) {
-    expect((await request(app).post('/login').set('x-tenant-slug', 'arena-' + i).set('X-Forwarded-For', '203.0.113.' + i)).status).toBe(401);
+  app.use(express.json());
+  const { loginIpLimiter, loginLimiter } = require('../src/middlewares/rateLimiter');
+  app.post('/login', loginIpLimiter, loginLimiter, (_req, res) => res.sendStatus(204));
+  for (let i = 0; i < 60; i++) {
+    const response = await request(app).post('/login')
+      .set('x-tenant-slug', 'fixture')
+      .set('X-Forwarded-For', '203.0.113.10')
+      .send({ email: 'fixture-' + i + '@example.test' });
+    expect(response.status).toBe(204);
   }
-  expect((await request(app).post('/login').set('x-tenant-slug', 'new-arena')).status).toBe(429);
+  const limited = await request(app).post('/login').set('x-tenant-slug', 'other-fixture')
+    .set('X-Forwarded-For', '203.0.113.20').send({ email: 'other-fixture@example.test' });
+  expect(limited.status).toBe(429);
+  expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
 });

@@ -1,7 +1,9 @@
 import { apiFetch as fetch } from '../utils/apiFetch';
 import { useState, useEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { X, Search, CalendarCheck, Clock, Loader2, Ticket, QrCode, ArrowRight, Ban, CheckCircle2, MessageCircle, AlertTriangle, ShieldCheck, Printer, Share2, FileText } from 'lucide-react';
 import { brl, maskPhone, formatLongDate } from '../lib/format';
+import './reservationReceiptPrint.css';
 
 
 
@@ -28,6 +30,7 @@ interface ReservaItem {
   grupo_id?: string;
   status: string;
   status_pagamento: string;
+  card_payment_state?: string | null;
   criado_em: string;
   codigo_validacao_cancelamento?: string;
   cliente_nome?: string;
@@ -37,6 +40,7 @@ interface ReservaItem {
   gateway_ref?: string;
   metodo_gateway?: string;
   status_gateway?: string;
+  estorno_integral_confirmado?: boolean;
   data_gateway?: string;
   metodo_pagamento?: string;
   data_pagamento?: string;
@@ -366,6 +370,7 @@ ${moneyEmoji} *Valor Pago:* R$ ${data.reserva.valor_total.toFixed(2)}`;
                 const isCancelada = r.status === 'Cancelada' || r.status_pagamento === 'Estornado' || r.status_pagamento === 'Expirado' || r.status_pagamento === 'Desistência';
                 const isPassada = isReservaPassada(r.data_reserva, r.hora_inicio);
                 const isPago = r.status_pagamento === 'Pago' || r.status === 'Confirmada';
+                const cardProcessing = ['creating', 'pending', 'unknown'].includes(r.card_payment_state || '');
                 const canCancel = !isCancelada && !isPassada;
 
                 const borderLeftColor = isCancelada
@@ -408,11 +413,11 @@ ${moneyEmoji} *Valor Pago:* R$ ${data.reserva.valor_total.toFixed(2)}`;
                       </p>
 
 
-                      {/* Ações de Pendência de Pix */}
-                      {(r.status === 'Pendente' || r.status_pagamento === 'Pendente') && !isCancelada && !isPassada && (
+                      {cardProcessing && <p className="mt-3 text-xs font-semibold text-pending-text">Pagamento no cartão em processamento</p>}
+                      {!cardProcessing && (r.status === 'Pendente' || r.status_pagamento === 'Pendente') && !isCancelada && !isPassada && (
                         <div className="mt-3 pt-2.5 border-t border-edge/60 flex items-center justify-between gap-2">
                           <span className="text-[11px] text-amber-600 font-semibold flex items-center gap-1">
-                            <QrCode size={13} /> Pix não concluído
+                            <QrCode size={13} /> {r.card_payment_state === 'failed' ? 'Cartão não concluído' : 'Pix não concluído'}
                           </span>
                           {onPayPending && (
                             <button
@@ -584,6 +589,9 @@ const EMOJI = {
 
 
 function ReceiptModal({ reserva, onClose }: Readonly<{ reserva: ReservaItem; onClose: () => void }>) {
+  const estornada = reserva.estorno_integral_confirmado
+    ?? ((reserva.total_horarios ?? 1) === 1 && reserva.status_pagamento === 'Estornado');
+  const cancelada = reserva.status === 'Cancelada' || estornada;
   const handlePrint = () => {
     window.print();
   };
@@ -598,7 +606,7 @@ ${EMOJI.ball} Quadra: ${reserva.quadra_nome}
 ${EMOJI.calendar} Data/Horário: ${formatLongDate(reserva.data_reserva)} (${reserva.hora_inicio} às ${reserva.hora_fim})
 ${EMOJI.user} Atleta: ${reserva.cliente_nome || 'Cliente'}
 ${EMOJI.money} Valor Pago: ${brl(reserva.valor_total)}
-${EMOJI.card} Status: ${reserva.status_pagamento === 'Pago' ? 'PAGO' : reserva.status_pagamento}`;
+${EMOJI.card} Status: ${estornada ? 'Estornado' : reserva.status_pagamento === 'Pago' ? 'PAGO' : reserva.status_pagamento}`;
 
     const url = `https://api.whatsapp.com/send?phone=${phoneNum}&text=${encodeURIComponent(textMsg)}`;
     window.open(url, '_blank');
@@ -623,22 +631,23 @@ ${EMOJI.card} Status: ${reserva.status_pagamento === 'Pago' ? 'PAGO' : reserva.s
     return 'Pix Pendente';
   };
 
-  return (
-    <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-fadeIn">
-      <div className="bg-white rounded-3xl p-5 max-w-sm w-full shadow-2xl space-y-4 animate-scaleIn relative overflow-hidden">
+  return createPortal(
+    <div className="reservation-receipt-layer fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-fadeIn">
+      <div role="dialog" aria-modal="true" aria-labelledby="reservation-receipt-title"
+        className="reservation-receipt bg-white rounded-3xl p-5 max-w-sm w-full shadow-2xl space-y-4 animate-scaleIn relative overflow-hidden">
         {/* Top Header */}
         <div className="flex items-center justify-between border-b border-edge pb-3">
-          <div className="flex items-center gap-2 text-charcoal font-bold text-sm">
+          <h3 id="reservation-receipt-title" className="flex items-center gap-2 text-charcoal font-bold text-sm">
             <FileText size={18} className="text-available-text" />
             Recibo de Agendamento
-          </div>
-          <button onClick={onClose} className="text-muted hover:text-charcoal p-1">
+          </h3>
+          <button onClick={onClose} aria-label="Fechar comprovante" className="reservation-receipt-controls text-muted hover:text-charcoal p-1">
             <X size={18} />
           </button>
         </div>
 
         {/* Ticket Digital Body */}
-        <div className="bg-cream/90 rounded-2xl p-4 border border-edge/80 space-y-3 relative text-xs text-charcoal shadow-inner">
+        <div className="reservation-receipt-details bg-cream/90 rounded-2xl p-4 border border-edge/80 space-y-3 relative text-xs text-charcoal shadow-inner">
           {/* Arena Info */}
           <div className="text-center pb-3 border-b border-dashed border-edge">
             <h4 className="font-bold text-sm text-charcoal">{reserva.arena?.nome || 'Arena'}</h4>
@@ -649,13 +658,13 @@ ${EMOJI.card} Status: ${reserva.status_pagamento === 'Pago' ? 'PAGO' : reserva.s
           {/* Status Badge */}
           <div className="flex items-center justify-between py-1">
             <span className="text-muted font-medium">Status do Pagamento:</span>
-            {reserva.status_pagamento === 'Pago' ? (
+            {cancelada ? (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-neutral-100 text-neutral-600 border border-neutral-200">
+                {estornada ? 'Estornado' : 'Cancelada'}
+              </span>
+            ) : reserva.status_pagamento === 'Pago' ? (
               <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-available-bg text-available-text border border-available-border flex items-center gap-1">
                 {EMOJI.check} Pago & Confirmado
-              </span>
-            ) : reserva.status === 'Cancelada' || reserva.status_pagamento === 'Estornado' ? (
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-neutral-100 text-neutral-600 border border-neutral-200">
-                Cancelada / Estornado
               </span>
             ) : (
               <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-700 border border-amber-200 flex items-center gap-1">
@@ -704,7 +713,7 @@ ${EMOJI.card} Status: ${reserva.status_pagamento === 'Pago' ? 'PAGO' : reserva.s
             {reserva.gateway_ref && (
               <div className="flex justify-between">
                 <span className="text-muted">Transação / Ref:</span>
-                <span className="font-mono text-[10px] truncate max-w-[150px]">{reserva.gateway_ref}</span>
+                <span className="reservation-receipt-reference font-mono text-[10px] truncate max-w-[150px]">{reserva.gateway_ref}</span>
               </div>
             )}
             <div className="flex justify-between">
@@ -721,7 +730,7 @@ ${EMOJI.card} Status: ${reserva.status_pagamento === 'Pago' ? 'PAGO' : reserva.s
         </div>
 
         {/* Buttons */}
-        <div className="space-y-2 pt-1">
+        <div className="reservation-receipt-controls space-y-2 pt-1">
           <button
             onClick={handleShare}
             className="w-full h-11 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition active:scale-[0.98]"
@@ -747,6 +756,7 @@ ${EMOJI.card} Status: ${reserva.status_pagamento === 'Pago' ? 'PAGO' : reserva.s
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -1,9 +1,9 @@
 import type { SaaSArena, ManagedUser, AuditLog } from '../types/api';
 import { MasterPageHeader as PageHeader } from '../components/MasterPageHeader';
 import { apiFetch as fetch } from '../utils/apiFetch';
-import { useMemo, useState, useEffect } from 'react';
+import { useMemo, useState, useEffect, useRef } from 'react';
 import { KeyRound, Power, History, Download, Users } from 'lucide-react';
-import { Card, Badge, Modal, ConfirmModal, Input, Select, EmptyState, Button } from '../components/ui';
+import { Card, Badge, Modal, Input, Select, EmptyState, Button } from '../components/ui';
 import { MasterPagination } from '../components/MasterPagination';
 import { exportMasterCsv } from '../utils/masterExport';
 import { formatDateTime } from '../data/mock';
@@ -27,6 +27,10 @@ export function MasterUsuarios() {
   
   const [deactivateUser, setDeactivateUser] = useState<ManagedUser | null>(null);
   const [resetUser, setResetUser] = useState<ManagedUser | null>(null);
+  const [pending, setPending] = useState(false);
+  const pendingAction = useRef(false);
+  const [actionError, setActionError] = useState('');
+  const [confirmation, setConfirmation] = useState('');
 
   const fetchUsuarios = async () => {
     try {
@@ -41,11 +45,11 @@ export function MasterUsuarios() {
         id: u.id,
         name: u.nome,
         email: u.email,
-        role: u.role === 'Administrador' ? 'admin' : u.role === 'Gerente' ? 'gerente' : 'recepcionista',
+        role: u.role === 'Administrador' ? 'admin' : String(u.role).toLowerCase(),
         roleOriginal: u.role,
         status: u.ativo === 1 ? 'ativo' : 'desativado',
-        arenaId: String(u.arenaId || ''),
-        arenaName: u.arenaName || 'Master/SuperAdmin',
+        arenaId: String(u.arenaId ?? ''),
+        arenaName: u.arenaName || (u.role === 'Cliente' && !u.arenaId ? 'Conta global' : 'Sem arena vinculada'),
       }));
 
       setUsers(mappedUsers);
@@ -78,41 +82,69 @@ export function MasterUsuarios() {
     }
   };
 
-  const handleToggleStatus = async () => {
-    if (!deactivateUser) return;
+  const closeUserAction = () => {
+    if (pendingAction.current) return;
+    setDeactivateUser(null);
+    setResetUser(null);
+    setActionError('');
+  };
+
+  const runUserAction = async (action: () => Promise<void>, fallbackMessage: string) => {
+    if (pendingAction.current) return;
+    pendingAction.current = true;
+    setPending(true);
+    setActionError('');
+    setConfirmation('');
     try {
-      const res = await fetch(`/api/saas/usuarios/${deactivateUser.id}/status`, {
-        method: 'PATCH',
-        headers: {}
-      });
-      if (res.ok) {
-        fetchUsuarios();
-      }
-    } catch (e) {
-      console.error(e);
+      await action();
+    } catch {
+      setActionError(fallbackMessage);
     } finally {
-      setDeactivateUser(null);
+      pendingAction.current = false;
+      setPending(false);
     }
+  };
+
+  const handleSetStatus = async () => {
+    if (!deactivateUser) return;
+    const userId = deactivateUser.id;
+    const ativo = deactivateUser.status === 'ativo' ? 0 : 1;
+    const fallbackMessage = 'Não foi possível confirmar o status do usuário. Tente novamente.';
+    await runUserAction(async () => {
+      const res = await fetch(`/api/saas/usuarios/${userId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ativo }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ativo !== ativo) {
+        setActionError(data?.error || fallbackMessage);
+        return;
+      }
+      setUsers(current => current.map(user => user.id === userId
+        ? { ...user, status: ativo === 1 ? 'ativo' : 'desativado' }
+        : user));
+      setConfirmation(ativo === 1 ? 'Conta reativada. O usuário precisa fazer um novo login.' : 'Conta desativada. As sessões do usuário foram encerradas.');
+      setDeactivateUser(null);
+    }, fallbackMessage);
   };
 
   const handleResetPassword = async () => {
     if (!resetUser) return;
-    try {
-      const res = await fetch(`/api/saas/usuarios/${resetUser.id}/reset-senha`, {
-        method: 'POST',
-        headers: {}
-      });
-      if (res.ok) {
-        alert('Link individual de redefinição enviado ao e-mail cadastrado.');
-      } else {
-        const data = await res.json().catch(() => ({}));
-        alert(data.error || 'Não foi possível enviar o link. Tente novamente.');
+    const userId = resetUser.id;
+    const fallbackMessage = 'Não foi possível confirmar o envio do link nem o encerramento das sessões. Tente novamente.';
+    await runUserAction(async () => {
+      const res = await fetch(`/api/saas/usuarios/${userId}/reset-senha`, { method: 'POST' });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.email_enviado !== true || data.sessoes_revogadas !== true) {
+        setActionError(data?.sessoes_revogadas === true
+          ? 'As sessões foram encerradas. O envio do link falhou. Tente enviar um novo link.'
+          : data?.error || fallbackMessage);
+        return;
       }
-    } catch (e) {
-      console.error(e);
-    } finally {
+      setConfirmation('As sessões foram encerradas. O serviço de e-mail aceitou o link de recuperação para envio ao endereço cadastrado.');
       setResetUser(null);
-    }
+    }, fallbackMessage);
   };
 
   const filtered = useMemo(() => {
@@ -126,7 +158,9 @@ export function MasterUsuarios() {
   }, [users, search, arenaFilter, roleFilter, statusFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-  const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const visiblePage = Math.min(page, totalPages);
+  const pageItems = filtered.slice((visiblePage - 1) * PAGE_SIZE, visiblePage * PAGE_SIZE);
+  const isDeactivating = deactivateUser?.status === 'ativo';
 
   if (loading) return <div className="p-8 text-center text-charcoal animate-pulse">Carregando usuários...</div>;
 
@@ -160,6 +194,7 @@ export function MasterUsuarios() {
               <option value="admin">Admin</option>
               <option value="gerente">Gerente</option>
               <option value="recepcionista">Recepcionista</option>
+              <option value="cliente">Cliente</option>
             </Select>
           </div>
           <div className="w-full sm:w-[150px]">
@@ -172,8 +207,10 @@ export function MasterUsuarios() {
         </div>
       </Card>
 
+      {confirmation && <p role="status" className="text-sm font-medium text-success">{confirmation}</p>}
+
       <Card className="master-data-panel master-users-table overflow-hidden">
-        <div className="master-table-heading"><strong><Users size={16} /> Todos os usuários <em>{filtered.length}</em></strong><span>Mostrando {filtered.length ? (page - 1) * PAGE_SIZE + 1 : 0}–{Math.min(page * PAGE_SIZE, filtered.length)} de {filtered.length}</span></div>
+        <div className="master-table-heading"><strong><Users size={16} /> Todos os usuários <em>{filtered.length}</em></strong><span>Mostrando {filtered.length ? (visiblePage - 1) * PAGE_SIZE + 1 : 0}–{Math.min(visiblePage * PAGE_SIZE, filtered.length)} de {filtered.length}</span></div>
         {pageItems.length === 0 ? (
           <EmptyState message="Nenhum usuário encontrado para os filtros aplicados." />
         ) : (
@@ -208,7 +245,7 @@ export function MasterUsuarios() {
             </table>
           </div>
         )}
-        <MasterPagination page={page} totalPages={totalPages} onPage={setPage} label="6 usuários por página" />
+        <MasterPagination page={visiblePage} totalPages={totalPages} onPage={setPage} label="6 usuários por página" />
       </Card>
 
       {/* Access history */}
@@ -230,21 +267,31 @@ export function MasterUsuarios() {
         )}
       </Modal>
 
-      {/* Reset password */}
-      <ConfirmModal open={!!resetUser} onClose={() => setResetUser(null)} onConfirm={handleResetPassword}
-        title="Enviar link de recuperação" confirmLabel="Enviar link por e-mail"
-        message={<>Um link individual será enviado ao e-mail de <strong>{resetUser?.name}</strong> para definir uma nova senha. O link vale por uma hora e as sessões atuais serão encerradas.</>}
-      />
+      <Modal open={!!resetUser} onClose={closeUserAction} title="Enviar link de recuperação" size="sm"
+        footer={<>
+          <Button variant="ghost" onClick={closeUserAction} disabled={pending}>Cancelar</Button>
+          <Button variant="primary" onClick={handleResetPassword} disabled={pending}>{pending ? 'Enviando…' : 'Enviar link por e-mail'}</Button>
+        </>}
+      >
+        <p className="text-sm text-muted">Um link individual será enviado ao e-mail de <strong>{resetUser?.name}</strong> para definir uma nova senha. O link vale por uma hora e as sessões atuais serão encerradas.</p>
+        {actionError && <p role="alert" className="mt-3 text-sm font-medium text-danger">{actionError}</p>}
+      </Modal>
 
-      {/* Deactivate */}
-      <ConfirmModal open={!!deactivateUser} onClose={() => setDeactivateUser(null)} onConfirm={handleToggleStatus}
-        title={deactivateUser?.status === 'ativo' ? 'Desativar usuário?' : 'Reativar usuário?'}
-        destructive={deactivateUser?.status === 'ativo'}
-        confirmLabel={deactivateUser?.status === 'ativo' ? 'Desativar' : 'Reativar'}
-        message={deactivateUser?.status === 'ativo'
-          ? <>A conta de <strong>{deactivateUser.name}</strong> será desativada (sem exclusão). O usuário perde acesso imediato.</>
-          : <>A conta de <strong>{deactivateUser?.name}</strong> será reativada.</>}
-      />
+      <Modal open={!!deactivateUser} onClose={closeUserAction} title={isDeactivating ? 'Desativar usuário?' : 'Reativar usuário?'} size="sm"
+        footer={<>
+          <Button variant="ghost" onClick={closeUserAction} disabled={pending}>Cancelar</Button>
+          <Button variant={isDeactivating ? 'danger' : 'primary'} onClick={handleSetStatus} disabled={pending}>
+            {pending ? 'Salvando…' : isDeactivating ? 'Desativar' : 'Reativar'}
+          </Button>
+        </>}
+      >
+        <p className={`text-sm ${isDeactivating ? 'text-danger' : 'text-muted'}`}>
+          {isDeactivating
+            ? <>A conta de <strong>{deactivateUser?.name}</strong> será desativada e todas as sessões serão encerradas.</>
+            : <>A conta de <strong>{deactivateUser?.name}</strong> será reativada. O usuário precisará fazer um novo login.</>}
+        </p>
+        {actionError && <p role="alert" className="mt-3 text-sm font-medium text-danger">{actionError}</p>}
+      </Modal>
     </div>
   );
 }

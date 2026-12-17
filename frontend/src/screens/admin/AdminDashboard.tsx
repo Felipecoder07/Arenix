@@ -43,6 +43,10 @@ interface DashboardData {
   quadrasStatus: QuadrasStatus[];
 }
 
+type ResumoState =
+  | { status: 'loading' | 'error' }
+  | { status: 'ready'; data: DashboardData };
+
 interface GradeData {
   quadras: Array<{
     id: number;
@@ -142,10 +146,11 @@ function DashboardMiniSlot({
 }
 
 export function AdminDashboard() {
-  const [data, setData] = useState<DashboardData | null>(null);
+  const [resumo, setResumo] = useState<ResumoState>({ status: 'loading' });
+  const [tentativaResumo, setTentativaResumo] = useState(0);
   const [grade, setGrade] = useState<GradeData | null>(null);
-  const [loading, setLoading] = useState(true);
   const [loadingGrade, setLoadingGrade] = useState(true);
+  const data = resumo.status === 'ready' ? resumo.data : null;
 
   const formatCurrency = (val: number) => {
     return (
@@ -158,57 +163,55 @@ export function AdminDashboard() {
   };
 
   useEffect(() => {
-    const fetchDashboard = async () => {
+    const controller = new AbortController();
+    const loadResumo = async () => {
       try {
-        const res = await fetch('/api/dashboard/resumo', { headers: {} });
-        if (res.ok) {
-          const json = await res.json();
-          setData(json);
-        }
-      } catch (err) {
-        console.error('Erro ao carregar resumo do dashboard:', err);
-      } finally {
-        setLoading(false);
+        const response = await fetch('/api/dashboard/resumo', { signal: controller.signal });
+        if (!response.ok) throw new Error('Resumo indisponível');
+        const payload: DashboardData | null = await response.json();
+        if (!payload || ![
+          payload.reservasDia, payload.reservasPendentesDia, payload.faturamentoDia,
+          payload.faturamentoPendente, payload.faturamentoMes, payload.taxaOcupacao,
+        ].every(Number.isFinite) || ![
+          payload.proximasReservas, payload.alertas, payload.inadimplentes, payload.quadrasStatus,
+        ].every(Array.isArray)) throw new Error('Resumo inválido');
+        if (!controller.signal.aborted) setResumo({ status: 'ready', data: payload });
+      } catch {
+        if (!controller.signal.aborted) setResumo({ status: 'error' });
       }
     };
+    void loadResumo();
+    return () => controller.abort();
+  }, [tentativaResumo]);
 
+  useEffect(() => {
+    const controller = new AbortController();
     const fetchGrade = async () => {
       try {
         const tzOffset = new Date().getTimezoneOffset() * 60000;
         const hoje = new Date(Date.now() - tzOffset).toISOString().split('T')[0];
         const res = await fetch(`/api/reservas/grade?data=${hoje}`, {
           headers: { 'Cache-Control': 'no-store' },
+          signal: controller.signal,
         });
         if (res.ok) {
           const json = await res.json();
-          setGrade(json);
+          if (!controller.signal.aborted) setGrade(json);
         }
       } catch (err) {
-        console.error('Erro ao carregar grade do dia:', err);
+        if (!controller.signal.aborted) console.error('Erro ao carregar grade do dia:', err);
       } finally {
-        setLoadingGrade(false);
+        if (!controller.signal.aborted) setLoadingGrade(false);
       }
     };
-
-    fetchDashboard();
-    fetchGrade();
+    void fetchGrade();
+    return () => controller.abort();
   }, []);
 
-  if (loading) {
-    return (
-      <div className="flex min-h-[400px] items-center justify-center text-[#4F5550] text-sm">
-        Carregando dados do painel...
-      </div>
-    );
-  }
-
-  // KPIs
-  const faturamentoDia = data?.faturamentoDia ?? 0;
-  const faturamentoPendente = data?.faturamentoPendente ?? 0;
-  const reservasPendentesDia = data?.reservasPendentesDia ?? 0;
-  const reservasDia = data?.reservasDia ?? 0;
-  const taxaOcupacao = data?.taxaOcupacao ?? 0;
-  const faturamentoMes = data?.faturamentoMes ?? 0;
+  const tentarResumoNovamente = () => {
+    setResumo({ status: 'loading' });
+    setTentativaResumo(tentativa => tentativa + 1);
+  };
 
   const isEndOfDay = new Date().getHours() >= 20;
   const totalInadimplente = data?.inadimplentes?.reduce((sum, item) => sum + item.deve, 0) ?? 0;
@@ -303,14 +306,34 @@ export function AdminDashboard() {
       <section
         className="w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-[14px]"
         aria-label="Indicadores do dia"
+        aria-busy={resumo.status === 'loading'}
       >
+        {!data && (
+          <div className="col-span-full rounded-[16px] border border-[#E6DED2] bg-white px-5 py-4">
+            {resumo.status === 'loading' ? (
+              <p role="status" className="text-sm text-[#4F5550]">Carregando resumo...</p>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div role="alert">
+                  <h2 className="font-semibold text-[#071915]">Resumo indisponível</h2>
+                  <p className="text-sm text-[#4F5550]">Não foi possível consultar os indicadores.</p>
+                </div>
+                <button type="button" onClick={tentarResumoNovamente}
+                  className="rounded-lg border border-[#9F978E] bg-[#F7F2EA] px-3 py-2 text-sm font-medium text-[#071915]">
+                  Tentar novamente
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+        {data && <>
         {/* Card 1: FATURAMENTO DO DIA */}
         <div className="box-border flex flex-col gap-[8px] p-[20px] justify-start items-start bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[16px] shadow-sm">
           <div className="text-[13px] leading-tight text-[#4F5550] font-[Inter,system-ui,sans-serif] font-normal tracking-[0.6px] whitespace-nowrap">
             FATURAMENTO DO DIA
           </div>
           <div className="text-[30px] leading-tight text-[#071915] font-[Inter,system-ui,sans-serif] font-normal whitespace-nowrap">
-            {formatCurrency(faturamentoDia)}
+            {formatCurrency(data.faturamentoDia)}
           </div>
           <div className="text-[13px] leading-tight text-[#4F5550] font-[Inter,system-ui,sans-serif] font-normal whitespace-nowrap">
             hoje
@@ -323,10 +346,10 @@ export function AdminDashboard() {
             FATURAMENTO PENDENTE
           </div>
           <div className="text-[30px] leading-tight text-[#071915] font-[Inter,system-ui,sans-serif] font-normal whitespace-nowrap">
-            {formatCurrency(faturamentoPendente)}
+            {formatCurrency(data.faturamentoPendente)}
           </div>
           <div className="max-w-full text-[13px] leading-snug text-[#4F5550] font-[Inter,system-ui,sans-serif] font-normal whitespace-normal break-words">
-            {reservasPendentesDia} reserva(s) com saldo pendente hoje
+            {data.reservasPendentesDia} reserva(s) com saldo pendente hoje
           </div>
         </div>
 
@@ -336,7 +359,7 @@ export function AdminDashboard() {
             RESERVAS DO DIA
           </div>
           <div className="text-[30px] leading-tight text-[#071915] font-[Inter,system-ui,sans-serif] font-normal whitespace-nowrap">
-            {reservasDia}
+            {data.reservasDia}
           </div>
           <div className="text-[13px] leading-tight text-[#4F5550] font-[Inter,system-ui,sans-serif] font-normal whitespace-nowrap">
             no dia de hoje
@@ -349,7 +372,7 @@ export function AdminDashboard() {
             TAXA DE OCUPAÇÃO
           </div>
           <div className="text-[30px] leading-tight text-[#071915] font-[Inter,system-ui,sans-serif] font-normal whitespace-nowrap">
-            {taxaOcupacao}%
+            {data.taxaOcupacao}%
           </div>
           <div className="text-[13px] leading-tight text-[#4F5550] font-[Inter,system-ui,sans-serif] font-normal whitespace-nowrap">
             da capacidade hoje
@@ -358,19 +381,20 @@ export function AdminDashboard() {
             <div
               className="h-full rounded-[4px] transition-all duration-300"
               style={{
-                width: `${Math.min(taxaOcupacao, 100)}%`,
+                width: `${Math.min(data.taxaOcupacao, 100)}%`,
                 backgroundColor:
-                  taxaOcupacao >= 80 ? '#138A4B' : taxaOcupacao >= 40 ? '#C8661A' : '#2E5BFF',
+                  data.taxaOcupacao >= 80 ? '#138A4B' : data.taxaOcupacao >= 40 ? '#C8661A' : '#2E5BFF',
               }}
             />
           </div>
         </div>
+        </>}
       </section>
 
       {/* Miolo Dashboard */}
       <section className="w-full grid grid-cols-1 lg:grid-cols-[1fr_360px] xl:grid-cols-[738px_1fr] gap-[18px] items-start">
         {/* Grade do Dia Hoje */}
-        <div className="box-border w-full flex flex-col gap-[14px] p-[24px] justify-start items-start bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[16px] shadow-sm">
+        <section aria-label="Grade do dia" className="box-border w-full flex flex-col gap-[14px] p-[24px] justify-start items-start bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[16px] shadow-sm">
           <div className="w-full flex justify-between items-center">
             <div className="text-[16px] text-[#071915] font-[Inter,system-ui,sans-serif] font-normal">
               Grade do Dia — Hoje
@@ -415,18 +439,18 @@ export function AdminDashboard() {
           <div className="w-full overflow-x-auto custom-scrollbar pt-1">
             {renderMiniGrade()}
           </div>
-        </div>
+        </section>
 
         {/* Coluna Ações Dashboard */}
         <div className="flex flex-col gap-[16px] w-full">
           {/* Próximas Reservas */}
-          <div className="box-border w-full min-h-[280px] p-[24px] bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[16px] flex flex-col justify-between shadow-sm">
-            <div>
+          <div className={`box-border w-full p-[24px] bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[16px] flex flex-col justify-between shadow-sm ${data ? 'min-h-[280px]' : ''}`}>
+            {data && <div>
               <div className="text-[16px] text-[#071915] font-[Inter,system-ui,sans-serif] font-normal mb-3">
                 Próximas Reservas
               </div>
 
-              {!data?.proximasReservas || data.proximasReservas.length === 0 ? (
+              {data.proximasReservas.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-6 text-center">
                   <div className="text-[28px] mb-2">{isEndOfDay ? '🌙' : '☀️'}</div>
                   <div className="text-[15px] text-[#071915] font-medium">
@@ -461,7 +485,7 @@ export function AdminDashboard() {
                   })}
                 </div>
               )}
-            </div>
+            </div>}
 
             <Link
               to="/admin/reservas"
@@ -472,11 +496,11 @@ export function AdminDashboard() {
           </div>
 
           {/* Atenção Sem Alertas */}
-          <div className="box-border w-full p-[24px] bg-[#FFF9ED] outline outline-1 outline-[#FFB545] -outline-offset-1 rounded-[14px] flex flex-col gap-[12px] shadow-sm">
+          {data && <div className="box-border w-full p-[24px] bg-[#FFF9ED] outline outline-1 outline-[#FFB545] -outline-offset-1 rounded-[14px] flex flex-col gap-[12px] shadow-sm">
             <div className="text-[15px] text-[#071915] font-medium flex items-center gap-1.5">
               <span>⚠</span> Atenção
             </div>
-            {!data?.alertas || data.alertas.length === 0 ? (
+            {data.alertas.length === 0 ? (
               <div className="text-[14px] text-[#4F5550]">
                 Nenhum alerta pendente.
               </div>
@@ -492,12 +516,12 @@ export function AdminDashboard() {
                 ))}
               </div>
             )}
-          </div>
+          </div>}
         </div>
       </section>
 
       {/* Cards Rodapé Dashboard */}
-      <section className="w-full grid grid-cols-1 md:grid-cols-3 gap-[16px] items-stretch">
+      {data && <section className="w-full grid grid-cols-1 md:grid-cols-3 gap-[16px] items-stretch">
         {/* Faturamento do Mês */}
         <div className="box-border flex flex-col gap-[8px] p-[16px] justify-between bg-[#FFFFFF] outline outline-1 outline-[#E6DED2] -outline-offset-1 rounded-[16px] shadow-sm">
           <div>
@@ -510,7 +534,7 @@ export function AdminDashboard() {
               </div>
             </div>
             <div className="text-[31px] text-[#071915] font-[Inter,system-ui,sans-serif] font-normal leading-tight">
-              {formatCurrency(faturamentoMes)}
+              {formatCurrency(data.faturamentoMes)}
             </div>
             <div className="text-[13px] text-[#4F5550] mt-1">
               No mês vigente
@@ -539,11 +563,11 @@ export function AdminDashboard() {
               {formatCurrency(totalInadimplente)}
             </div>
             <div className="text-[13px] text-[#4F5550] mt-1">
-              {data?.inadimplentes?.length || 0} reservas em aberto
+              {data.inadimplentes.length} reservas em aberto
             </div>
           </div>
           <div className="pt-2">
-            {!data?.inadimplentes || data.inadimplentes.length === 0 ? (
+            {data.inadimplentes.length === 0 ? (
               <div className="text-[14px] text-[#4F5550]">
                 Sem inadimplentes.
               </div>
@@ -566,7 +590,7 @@ export function AdminDashboard() {
             Status das Quadras
           </div>
           <div className="flex flex-col gap-[8px] w-full mt-1">
-            {!data?.quadrasStatus || data.quadrasStatus.length === 0 ? (
+            {data.quadrasStatus.length === 0 ? (
               <div className="text-[13px] text-[#4F5550]">Nenhuma quadra cadastrada.</div>
             ) : (
               data.quadrasStatus.map((q, idx) => (
@@ -591,7 +615,7 @@ export function AdminDashboard() {
             )}
           </div>
         </div>
-      </section>
+      </section>}
     </div>
   );
 }

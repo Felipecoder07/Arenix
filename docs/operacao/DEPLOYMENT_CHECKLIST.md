@@ -32,9 +32,12 @@ Usar `backend/.env.example` como referência, sem sobrescrever as credenciais lo
 | `APP_TIMEZONE` | `America/Sao_Paulo`, salvo decisão operacional diferente |
 | `SECRETS_KEYRING_FILE` e `SECRETS_ACTIVE_KEY_ID` | Chaves protegidas fora da aplicação; preservar as que decifram dados existentes |
 | `BACKUP_DIR` | Diretório privado, fora da raiz pública |
+| `PRIVACY_JOURNAL_DIR` | Caminho absoluto persistente independente da base operacional, dos uploads e dos backups. Vincular a base vigente antes de iniciar. |
 | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASS` | Conta transacional autorizada |
 | `GOOGLE_CLIENT_ID` e `VITE_GOOGLE_CLIENT_ID` | IDs correspondentes e origens autorizadas |
 | `ENABLE_PUBLIC_BOOKING_CARD` | `false` no lançamento Pix |
+| `VITE_TERMS_OF_USE_URL` e `VITE_PRIVACY_POLICY_URL` | Endereços HTTPS dos documentos aprovados. Configure os mesmos valores no runtime do backend para o checkout e no build do painel para a landing. |
+| `ENABLE_PUBLIC_ARENA_SIGNUP` | Mantenha `false` durante a preparação. O cadastro público de arenas em produção requer `true` e os dois endereços legais válidos. |
 
 As credenciais Mercado Pago do Master são lidas prioritariamente do banco cifrado. Um valor vazio persistido desativa o fallback para ambiente: preencher apenas o `.env` pode não habilitar a integração. Configurar e conferir pelo painel Master, mantendo separados o token SaaS e a conta de cada arena.
 
@@ -52,9 +55,12 @@ Publicar `frontend/dist` na raiz estática e `tela cliente/dist` em `/athlete/`.
 
 - [ ] Instalar dependências pelos lockfiles e iniciar uma única instância do backend no modelo atual. O cron é iniciado dentro do processo.
 - [ ] Criar backup consistente e ensaiar migrações em cópia antes de atualizar o banco ativo.
+- [ ] Vincular o registro de exclusões à base vigente e validar recuperação isolada de um backup anterior à exclusão de uma conta. [Procedimento](RESTAURACAO_PRIVACIDADE.md)
 - [ ] Confirmar `FaturasSaaS.gateway_estornado_ref`, adicionada pela inicialização, antes de liberar pagamentos. A proteção não reconstrói estornos anteriores à migração.
 - [ ] Validar DNS, certificados, `nginx -t`, as duas interfaces e reinício automático; bloquear acesso público direto à porta Node.
 - [ ] Habilitar HSTS depois de comprovar HTTPS no destino.
+
+Execute `npm run check:local -- --service-env` com o ambiente privado do serviço carregado. O comando usa as variáveis do processo, abre o SQLite de `APP_DATA_DIR` em leitura e confere integridade, esquema de segredos, filas e configuração. Em produção, configuração reprovada faz o comando retornar erro. A homologação no destino continua registrada no checklist.
 
 ## Provedores e homologação
 
@@ -85,5 +91,14 @@ Implementação local registrada no [plano Pix](../planejamento/PLANO_IMPLEMENTA
 - [ ] Monitorar saúde, falhas de cobrança/webhook, filas, espaço em disco, cron e backups.
 - [ ] Conciliar dados históricos; pagamentos simulados não comprovam recebimento real.
 - [ ] Registrar evidências e responsável por cada critério antes de liberar clientes reais.
+- [ ] Abrir e conferir os Termos de Uso e a Política de Privacidade na landing e no checkout antes de habilitar `ENABLE_PUBLIC_ARENA_SIGNUP`. A API informa o estado em `/api/auth/cadastro-comercial`. Com o cadastro fechado, o Master ainda pode convidar arenas para o piloto.
+
+Em 9 de dezembro foi aprovado um ensaio isolado de backup e restauração do SQLite e de um upload fictício, com leitura de segredo cifrado usando uma chave efêmera. O checklist do destino continua aberto para backup externo, restauração dos volumes reais, monitoramento e homologação de provedores. O histórico está no [registro de prontidão](../planejamento/ARENIX_PRONTIDAO_PRODUCAO.md#registro-de-execução).
+
+### Execução e ensaio do backup SQLite
+
+1. Execute `node backend/scripts/backup_db.js` da raiz da aplicação, com `APP_DATA_DIR` e `BACKUP_DIR` carregados do ambiente privado do serviço. O comando abre `courtmanager.sqlite` em leitura e só publica `backup_*.sqlite` após validar a integridade e as tabelas básicas. Trate qualquer saída diferente de zero como falha do agendamento.
+2. Para a cópia a ser restaurada, coordene o backup com a cópia dos uploads em um intervalo sem alterações nesses dados. Registre os nomes das cópias e mantenha os arquivos fora da raiz pública, com uma cópia externa. Guarde o keyring correspondente separadamente com o acesso previsto para recuperação.
+3. Restaure o SQLite como `courtmanager.sqlite` e os uploads nos diretórios de uma instância isolada. Verifique a integridade, a leitura dos registros cifrados, o login de um operador autorizado e uma imagem da arena. Registre versão, data, duração e resultado antes de marcar o ensaio do destino como concluído.
 
 Detalhes: [operação de segurança](../historico/security-operations-2026-09-21.md) e [homologação](../historico/HOMOLOGACAO.md).

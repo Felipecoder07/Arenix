@@ -1,7 +1,26 @@
 const logger = require('../utils/safeLogger').forModule('quadrasController');
 const db = require('../config/database');
 const logAuditEvent = require('../utils/auditLogger');
-const { cents } = require('../utils/security');
+const { cents, httpError } = require('../utils/security');
+const { contarQuadrasAtivas } = require('../services/arenaPlanService');
+
+async function validarVagaParaQuadraAtiva(tenantId) {
+  const plano = await db.getAsync(`
+    SELECT p.nome, p.max_quadras FROM Arenas a
+    JOIN PlanosSaaS p ON a.plano_id = p.id WHERE a.id = ?
+  `, [tenantId]);
+  if (!plano || plano.max_quadras <= 0) return;
+  const atual = await contarQuadrasAtivas(tenantId);
+  if (atual >= plano.max_quadras) {
+    throw Object.assign(httpError(403, `O plano ${plano.nome} permite até ${plano.max_quadras} quadras ativas. Desative uma quadra ou troque de plano para continuar.`), {
+      code: 'PLAN_LIMIT_REACHED', limite: plano.max_quadras, atual,
+    });
+  }
+}
+
+function responderLimiteDeQuadras(res, { message, code, limite, atual }) {
+  return res.status(403).json({ error: message, code, limite, atual });
+}
 
 function validCourtHours(opening, closing) {
   const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -64,29 +83,6 @@ const criarQuadra = async (req, res) => {
       return res.status(400).json({ error: 'Informe horários válidos. O fechamento deve ser depois da abertura.' });
     }
 
-    // Validar limite de quadras do plano SaaS da arena
-    const arenaPlano = await db.getAsync(`
-      SELECT p.nome, p.max_quadras 
-      FROM Arenas a
-      LEFT JOIN PlanosSaaS p ON a.plano_id = p.id
-      WHERE a.id = ?
-    `, [tenant_id]);
-
-    if (arenaPlano && arenaPlano.max_quadras) {
-      const quadrasCount = await db.getAsync(
-        "SELECT COUNT(*) as total FROM Quadras WHERE tenant_id = ? AND status != 'Excluida'",
-        [tenant_id]
-      );
-      if (quadrasCount && quadrasCount.total >= arenaPlano.max_quadras) {
-        return res.status(403).json({
-          error: `Limite de quadras atingido para o plano ${arenaPlano.nome} (máximo ${arenaPlano.max_quadras} quadras). Faça upgrade do seu plano para cadastrar mais quadras.`,
-          code: 'PLAN_LIMIT_REACHED',
-          limite: arenaPlano.max_quadras,
-          atual: quadrasCount.total
-        });
-      }
-    }
-
     const basePrice = preco_base != null ? cents(preco_base) : 8000;
 
     let modalList = [];
@@ -107,19 +103,14 @@ const criarQuadra = async (req, res) => {
 
     const modalJson = JSON.stringify(modalList);
 
-    const insert = await db.runAsync(
-      `INSERT INTO Quadras (tenant_id, nome, tipo, modalidades, preco_base, hora_abertura, hora_fechamento, status) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'Ativa')`,
-      [
-        tenant_id, 
-        nome, 
-        tipo, 
-        modalJson,
-        basePrice, 
-        hora_abertura || '07:00', 
-        hora_fechamento || '22:00'
-      ]
-    );
+    const insert = await db.transaction(async () => {
+      await validarVagaParaQuadraAtiva(tenant_id);
+      return db.runAsync(
+        `INSERT INTO Quadras (tenant_id, nome, tipo, modalidades, preco_base, hora_abertura, hora_fechamento, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'Ativa')`,
+        [tenant_id, nome, tipo, modalJson, basePrice, hora_abertura, hora_fechamento]
+      );
+    });
 
     logAuditEvent(req.user.id, 'Criação de Quadra', `Criou a quadra "${nome}" (${tipo})`, req.ip);
 
@@ -134,6 +125,7 @@ const criarQuadra = async (req, res) => {
       status: 'Ativa' 
     });
   } catch (error) {
+    if (error.code === 'PLAN_LIMIT_REACHED') return responderLimiteDeQuadras(res, error);
     logger.error('Erro ao criar quadra:', error);
     res.status(500).json({ error: 'Erro ao criar quadra.' });
   }
@@ -177,17 +169,23 @@ const atualizarQuadra = async (req, res) => {
 
     const modalJson = JSON.stringify(modalList);
 
-    await db.runAsync(
-      `UPDATE Quadras 
-       SET nome = ?, tipo = ?, modalidades = ?, preco_base = ?, hora_abertura = ?, hora_fechamento = ?, status = ?
-       WHERE id = ?`,
-      [nome, tipo, modalJson, basePrice, hora_abertura, hora_fechamento, status, quadraId]
-    );
+    await db.transaction(async () => {
+      if (status === 'Ativa') {
+        const atual = await db.getAsync('SELECT status FROM Quadras WHERE id = ? AND tenant_id = ?', [quadraId, tenant_id]);
+        if (atual?.status !== 'Ativa') await validarVagaParaQuadraAtiva(tenant_id);
+      }
+      await db.runAsync(
+        `UPDATE Quadras SET nome = ?, tipo = ?, modalidades = ?, preco_base = ?, hora_abertura = ?, hora_fechamento = ?,
+         status = COALESCE(?, status) WHERE id = ? AND tenant_id = ?`,
+        [nome, tipo, modalJson, basePrice, hora_abertura, hora_fechamento, status, quadraId, tenant_id]
+      );
+    });
 
     logAuditEvent(req.user.id, 'Edição de Quadra', `Atualizou a quadra "${nome}" (ID ${quadraId})`, req.ip);
 
     res.json({ message: 'Quadra atualizada com sucesso.' });
   } catch (error) {
+    if (error.code === 'PLAN_LIMIT_REACHED') return responderLimiteDeQuadras(res, error);
     logger.error('Erro ao atualizar quadra:', error);
     res.status(500).json({ error: 'Erro ao atualizar quadra.' });
   }
@@ -200,37 +198,21 @@ const alterarStatusQuadra = async (req, res) => {
     const quadraId = req.params.id;
     const { status } = req.body;
 
-    const quadra = await db.getAsync('SELECT id, nome, status FROM Quadras WHERE id = ? AND tenant_id = ?', [quadraId, tenant_id]);
+    const quadra = await db.transaction(async () => {
+      const atual = await db.getAsync('SELECT id, nome, status FROM Quadras WHERE id = ? AND tenant_id = ?', [quadraId, tenant_id]);
+      if (!atual) return null;
+      if (status === 'Ativa' && atual.status !== 'Ativa') await validarVagaParaQuadraAtiva(tenant_id);
+      await db.runAsync('UPDATE Quadras SET status = ? WHERE id = ? AND tenant_id = ?', [status, quadraId, tenant_id]);
+      return atual;
+    });
     if (!quadra) {
       return res.status(404).json({ error: 'Quadra não encontrada.' });
     }
 
-    if (status === 'Ativa' && quadra.status !== 'Ativa') {
-      const arenaPlano = await db.getAsync(`
-        SELECT p.nome, p.max_quadras 
-        FROM Arenas a
-        LEFT JOIN PlanosSaaS p ON a.plano_id = p.id
-        WHERE a.id = ?
-      `, [tenant_id]);
-
-      if (arenaPlano && arenaPlano.max_quadras) {
-        const ativasCount = await db.getAsync(
-          "SELECT COUNT(*) as total FROM Quadras WHERE tenant_id = ? AND status = 'Ativa'",
-          [tenant_id]
-        );
-        if (ativasCount && ativasCount.total >= arenaPlano.max_quadras) {
-          return res.status(403).json({
-            error: `Não é possível reativar. Limite de ${arenaPlano.max_quadras} quadras ativas já foi atingido no plano ${arenaPlano.nome}.`,
-            code: 'PLAN_LIMIT_REACHED'
-          });
-        }
-      }
-    }
-
-    await db.runAsync('UPDATE Quadras SET status = ? WHERE id = ?', [status, quadraId]);
     logAuditEvent(req.user.id, 'Status de Quadra', `Alterou o status da quadra "${quadra.nome || quadraId}" para ${status}`, req.ip);
     res.json({ message: `Quadra marcada como ${status}` });
   } catch (error) {
+    if (error.code === 'PLAN_LIMIT_REACHED') return responderLimiteDeQuadras(res, error);
     logger.error('Erro ao alterar status:', error);
     res.status(500).json({ error: 'Erro interno ao alterar status.' });
   }

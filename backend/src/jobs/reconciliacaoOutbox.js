@@ -5,12 +5,15 @@ const {
   resolverContextoWebhookMercadoPago,
   reconciliarPagamentoSemReferencia,
   liquidarWebhookMercadoPago,
+  reconcileCardById,
   reconciliarEstornoMercadoPago
 } = require('../services/gatewayService');
 
 const DEFAULT_STALE_MS = 5 * 60 * 1000;
 const BATCH_SIZE = 100;
 let activeRun = null;
+const DAY = 24 * 60 * 60 * 1000;
+const retryDelay = attempts => Math.min(60, 2 ** Math.min(6, attempts)) * 60 * 1000;
 
 async function enqueueReview(id, kind, payload) {
   await db.runAsync(
@@ -19,20 +22,49 @@ async function enqueueReview(id, kind, payload) {
   );
 }
 
+async function reconcileCardNotifications(now) {
+  const entries = await db.allAsync(`SELECT n.*,i.tenant_id FROM CardPaymentNotifications n
+    JOIN PaymentIntents i ON i.id=n.intent_id WHERE n.next_attempt<=? ORDER BY n.next_attempt LIMIT ?`, [now, BATCH_SIZE]);
+  for (const entry of entries) {
+    let outcome;
+    try {
+      outcome = await reconcileCardById(entry.intent_id, entry.payment_id, entry.tenant_id);
+    } catch {
+      outcome = { state: 'pending', reason: 'provider_unavailable' };
+    }
+    const retry = outcome.state === 'pending' && !outcome.provider_status && now - entry.received < DAY;
+    await db.transaction(async () => {
+      if (retry) {
+        await db.runAsync('UPDATE CardPaymentNotifications SET attempts=attempts+1,next_attempt=? WHERE intent_id=? AND payment_id=?',
+          [now + retryDelay(entry.attempts), entry.intent_id, entry.payment_id]);
+        return;
+      }
+      if (outcome.reason) {
+        await enqueueReview(`reconcile:card-webhook:${entry.intent_id}`, 'card_notification_reconciliation_required', {
+          tenant_id: entry.tenant_id, payment_intent_id: entry.intent_id, reason: outcome.reason,
+        });
+      }
+      await db.runAsync('DELETE FROM CardPaymentNotifications WHERE intent_id=? AND payment_id=?', [entry.intent_id, entry.payment_id]);
+    });
+  }
+}
+
 async function resolverPagamentosPendentes({ now = Date.now(), olderThanMs = DEFAULT_STALE_MS } = {}) {
   await ensureSecuritySchema(db);
+  await reconcileCardNotifications(now);
   const threshold = now - Math.max(0, olderThanMs);
   const result = { payments: 0, refunds: 0, completed: 0, pending: 0, failed: 0, blocked: 0, errors: 0 };
 
   const paymentsWithoutReference = await db.allAsync(`
-    SELECT id, tenant_id, gateway_ref, updated
+    SELECT id, tenant_id, gateway_ref, updated, method, reconcile_count
     FROM PaymentIntents
     WHERE state IN ('creating', 'pending', 'unknown')
       AND (gateway_ref IS NULL OR TRIM(gateway_ref) = '')
       AND updated <= ?
+      AND (method<>'Cartao' OR next_reconcile IS NULL OR next_reconcile<=?)
     ORDER BY updated, id
     LIMIT ?
-  `, [threshold, BATCH_SIZE]);
+  `, [threshold, now, BATCH_SIZE]);
 
   for (const intent of paymentsWithoutReference) {
     result.payments++;
@@ -40,16 +72,25 @@ async function resolverPagamentosPendentes({ now = Date.now(), olderThanMs = DEF
       const outcome = await reconciliarPagamentoSemReferencia(intent.id);
       const state = outcome?.state || 'pending';
       if (Object.hasOwn(result, state)) result[state]++;
-      if (state === 'blocked' || (state === 'pending' && now - Number(intent.updated) >= 24 * 60 * 60 * 1000)) {
+      if (state === 'blocked' || (state === 'pending' && now - Number(intent.updated) >= DAY)) {
         await enqueueReview(`reconcile:payment:${intent.id}`, 'payment_reference_reconciliation_required', {
           tenant_id: intent.tenant_id,
           payment_intent_id: intent.id,
-          state
+          state, reason: outcome?.reason
         });
       }
     } catch (error) {
       result.errors++;
       logger.warn(`[Reconciliação] Falha temporária ao pesquisar intenção ${intent.id}:`, error.message);
+      if (intent.method === 'Cartao' && now - Number(intent.updated) >= DAY) {
+        await enqueueReview(`reconcile:payment:${intent.id}`, 'payment_reference_reconciliation_required', {
+          tenant_id: intent.tenant_id, payment_intent_id: intent.id, reason: 'provider_unavailable',
+        });
+      }
+    } finally {
+      if (intent.method === 'Cartao') await db.runAsync(`UPDATE PaymentIntents
+        SET reconcile_count=reconcile_count+1,last_reconciled=?,next_reconcile=? WHERE id=? AND gateway_ref IS NULL`,
+      [now, now + retryDelay(intent.reconcile_count), intent.id]);
     }
   }
 

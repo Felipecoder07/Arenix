@@ -18,7 +18,7 @@ const { decrypt, simulationAllowed, cents, httpError } = require('../utils/secur
 
 const crypto = require("node:crypto");
 const db = require('../config/database');
-const logAuditEvent = require('../utils/auditLogger');
+const { logArenaAuditEvent } = require('../utils/auditLogger');
 const { gerarPixEMV } = require('../utils/pixPayload');
 const { sendEmail } = require('./emailService');
 
@@ -70,6 +70,9 @@ const gerarPixFaturaSaaS = async (faturaId) => {
     throw new Error(`Fatura #${faturaId} já está paga.`);
   }
   if (!['Pendente', 'Atrasada'].includes(fatura.status)) throw httpError(409, 'Fatura indisponível para pagamento.');
+  if (fatura.ajuste_valido_ate && fatura.ajuste_valido_ate <= require('../utils/dateUtils').getTodayString()) {
+    throw httpError(409, 'O período deste upgrade terminou. Consulte a assinatura para renovar.');
+  }
   if (fatura.gateway_ref && fatura.gateway_estornado_ref === fatura.gateway_ref) {
     throw httpError(409, 'Este Pix foi estornado. Solicite a regularização da fatura ao suporte.');
   }
@@ -78,7 +81,9 @@ const gerarPixFaturaSaaS = async (faturaId) => {
 
   // Online QR reuse must honor the recorded attempt, amount and receiving account.
   const token = await getMasterAccessToken();
-  if (token) return require('./saasPixService').issue(fatura, token);
+  if (token || require('./mercadoPagoOrdersSandbox').enabledFor(fatura.tenant_id, 'saas')) {
+    return require('./saasPixService').issue(fatura, token);
+  }
   if (!simulationAllowed()) throw require('../utils/paymentProviderError').paymentError('PIX_PROVIDER_REJECTED');
   if (fatura.gateway_ref && !String(fatura.gateway_ref).startsWith('SIM_SAAS_')) {
     throw require('../utils/paymentProviderError').paymentError('PIX_RECONCILIATION_PENDING');
@@ -92,6 +97,8 @@ const gerarPixFaturaSaaS = async (faturaId) => {
       const fallbackQr = fatura.copia_cola 
         ? await require('qrcode').toDataURL(fatura.copia_cola) 
         : null;
+      const current = await db.getAsync('SELECT status FROM FaturasSaaS WHERE id=?', [fatura.id]);
+      if (!['Pendente', 'Atrasada'].includes(current?.status)) throw httpError(409, 'Fatura indisponível para pagamento.');
       return {
         qr_code: fallbackQr,
         copia_cola: fatura.copia_cola,
@@ -119,17 +126,19 @@ const gerarPixFaturaSaaS = async (faturaId) => {
     const gatewayRef = fatura.gateway_ref || `SIM_SAAS_FATURA_${fatura.id}_${Date.now()}`;
     const qrCodeUrl = await require('qrcode').toDataURL(copiaCola);
 
-    await db.runAsync(`
-      UPDATE FaturasSaaS
-      SET gateway_ref     = ?,
-          copia_cola      = ?,
-          qr_expira_em    = ?,
-          metodo_pagamento = 'Pix Online'
-      WHERE id = ?
-    `, [gatewayRef, copiaCola, expiraEmISO, faturaId]);
-
-    logAuditEvent(0, 'SaaS Billing: Pix Gerado (Dev/EMV)',
-      `Pix de R$${valorReais.toFixed(2)} gerado para Fatura #${faturaId} (Arena: ${fatura.arena_nome})`, '127.0.0.1');
+    await db.transaction(async () => {
+      const updated = await db.runAsync(`
+        UPDATE FaturasSaaS
+        SET gateway_ref     = ?,
+            copia_cola      = ?,
+            qr_expira_em    = ?,
+            metodo_pagamento = 'Pix Online'
+        WHERE id = ? AND status IN ('Pendente', 'Atrasada')
+      `, [gatewayRef, copiaCola, expiraEmISO, fatura.id]);
+      if (!updated.changes) throw httpError(409, 'Fatura indisponível para pagamento.');
+      await logArenaAuditEvent(fatura.tenant_id, null, 'SaaS Billing: Pix Gerado (Dev/EMV)',
+        `Pix simulado gerado para a fatura #${fatura.id}.`);
+    });
 
     return {
       qr_code: qrCodeUrl,
@@ -182,11 +191,12 @@ const liquidarFaturaSaaS = async (gatewayRef, payment) => db.transaction(async (
   }
 
   const valorCentavos = faturaValorCentavos(fatura.valor);
-  if (!payment && !simulationAllowed()) throw httpError(403,'Confirmacao do provedor obrigatoria.');
+  if (!payment && (!simulationAllowed() || require('./mercadoPagoOrdersSandbox').isOrderId(gatewayRef))) {
+    throw httpError(403,'Confirmacao do provedor obrigatoria.');
+  }
   if(payment && (String(payment.id)!==String(gatewayRef) || payment.status!=='approved' || payment.currency_id!=='BRL' || cents(payment.transaction_amount)!==valorCentavos)) throw httpError(400,'Pagamento divergente da fatura.');
   if (payment) {
-    const token = await getMasterAccessToken();
-    if (!token || String(payment.collector_id) !== await require('./saasPixService').masterReceiver(token)) {
+    if (!await require('./saasPixService').verifyInvoiceReceiver(fatura, payment)) {
       throw httpError(400, 'Recebedor divergente da fatura.');
     }
   }
@@ -201,11 +211,8 @@ const liquidarFaturaSaaS = async (gatewayRef, payment) => db.transaction(async (
 
   const { arena_desbloqueada: arenaDesbloqueada, plano_atualizado: planoAtualizado } =
     await require('./saasSettlementService').aplicarPagamento(fatura);
-  const novoCiclo = fatura.ciclo || 'mensal';
-
-  logAuditEvent(0, 'SaaS Billing: Fatura Liquidada',
-    `Fatura #${fatura.id} paga via Pix Online (ref: ${gatewayRef}). Arena ${arenaDesbloqueada ? 'REATIVADA' : 'já ativa'}.${planoAtualizado ? ` Plano atualizado para ID ${fatura.plano_id} (${novoCiclo}).` : ''}`,
-    '127.0.0.1');
+  await logArenaAuditEvent(fatura.tenant_id, null, 'SaaS Billing: Fatura Liquidada',
+    `Fatura #${fatura.id} paga via Pix.${arenaDesbloqueada ? ' Arena reativada.' : ''}${planoAtualizado ? ' Plano atualizado.' : ''}`);
 
   return {
     sucesso: true,
@@ -293,7 +300,7 @@ const gerarHtmlAvisoVencimento = (fatura) => {
 const enviarAvisosVencimento = async () => {
   try {
     const faturasProximas = await db.allAsync(`
-      SELECT f.id, f.valor, f.data_vencimento, a.nome as arena_nome,
+      SELECT f.id, f.tenant_id, f.valor, f.data_vencimento, a.nome as arena_nome,
              COALESCE(a.email, (SELECT email FROM Usuarios WHERE tenant_id = a.id AND perfil = 'Administrador' AND ativo = 1 LIMIT 1)) as arena_email
       FROM FaturasSaaS f
       JOIN Arenas a ON f.tenant_id = a.id
@@ -310,21 +317,21 @@ const enviarAvisosVencimento = async () => {
         `para '${fatura.arena_nome}' vence em ${fatura.data_vencimento}. E-mail: ${fatura.arena_email || 'Nenhum'}`
       );
 
+      let enviado = false;
       if (fatura.arena_email) {
         const assunto = `⚠️ Aviso de Vencimento: Fatura #${fatura.id} vence em ${formatarDataBR(fatura.data_vencimento)} — Arenix`;
         const html = gerarHtmlAvisoVencimento(fatura);
-        const enviado = await sendEmail(fatura.arena_email, assunto, html);
+        enviado = await sendEmail(fatura.arena_email, assunto, html);
         if (enviado) {
           enviadosCount++;
         }
       }
 
-      logAuditEvent(
-        0,
+      await logArenaAuditEvent(
+        fatura.tenant_id, null,
         'SaaS Billing: Aviso de Vencimento',
-        `Aviso enviado para Arena '${fatura.arena_nome}' (E-mail: ${fatura.arena_email || 'Não informado'}) — Fatura #${fatura.id} vence em ${fatura.data_vencimento}`,
-        '127.0.0.1'
-      );
+        `Fatura #${fatura.id} vence em ${fatura.data_vencimento}. ${enviado ? 'Aviso aceito para envio.' : 'Envio sem confirmação.'}`
+      ).catch(err => logger.error('Falha ao registrar o aviso de vencimento.', err));
     }
 
     return { avisadas: faturasProximas.length, enviados: enviadosCount };

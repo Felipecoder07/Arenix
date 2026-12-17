@@ -336,6 +336,7 @@ export function TenantLogin() {
               Cadastre sua arena
             </Link>
           </div>
+          <Link to="/minha-conta" className="text-sm font-semibold text-[#071915] underline">Acessar Minha conta</Link>
         </div>
 
         {/* Selo de Segurança */}

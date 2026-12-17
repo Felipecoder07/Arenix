@@ -1,6 +1,13 @@
 const logger = require('../utils/safeLogger').forModule('auditoriaController');
 const db = require('../config/database');
 const logAuditEvent = require('../utils/auditLogger');
+const { httpError, publicError } = require('../utils/security');
+
+const tenantActorName = "CASE WHEN u.perfil = 'SuperAdmin' THEN NULL ELSE u.nome END";
+const tenantActorIp = "CASE WHEN u.perfil = 'SuperAdmin' THEN NULL ELSE l.ip END";
+const tenantLogFields = `l.id, l.tenant_id,
+  CASE WHEN u.perfil = 'SuperAdmin' THEN NULL ELSE l.usuario_id END AS usuario_id,
+  l.evento, l.detalhes, ${tenantActorIp} AS ip, l.criado_em, ${tenantActorName} AS usuario_nome`;
 
 const EVENTO_FILTERS = {
   'Login': "l.evento IN ('Login bem-sucedido', 'Tentativa de login falha')",
@@ -21,19 +28,75 @@ const EVENTO_FILTERS = {
   'Exportação de relatório': "l.evento = 'Exportação de Relatório'"
 };
 
-function buildAuditQuery(tenant_id, { data_inicio, data_fim, busca, evento }) {
+const DAY_MS = 86400000;
+
+function calendarDay(value) {
+  if (value === undefined || value === '') return null;
+  const stamp = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+    ? Date.parse(`${value}T00:00:00Z`) : NaN;
+  if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0, 10) !== value) {
+    throw httpError(400, 'Data inválida. Use AAAA-MM-DD.');
+  }
+  return stamp;
+}
+
+function firstInstantOfDay(day, formatLocalDay) {
+  const date = new Date(day);
+  const target = date.getUTCFullYear() * 10000 + (date.getUTCMonth() + 1) * 100 + date.getUTCDate();
+  let start = day - DAY_MS;
+  let end = day + DAY_MS;
+  // Find the first instant on or after the calendar boundary, even when a clock change skips midnight.
+  while (start < end) {
+    const mid = Math.floor((start + end) / 2);
+    if (formatLocalDay(mid) < target) start = mid + 1;
+    else end = mid;
+  }
+  return new Date(start).toISOString();
+}
+
+function auditPeriod({ data_inicio, data_fim, fuso_horario }) {
+  if (fuso_horario === undefined) return { data_inicio, data_fim };
+  let formatter;
+  try {
+    if (typeof fuso_horario !== 'string' || !/^[A-Za-z][A-Za-z0-9_+/-]{0,79}$/.test(fuso_horario)) throw new RangeError();
+    formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: fuso_horario, era: 'short', year: 'numeric', month: '2-digit', day: '2-digit',
+    });
+  } catch {
+    throw httpError(400, 'Fuso horário inválido.');
+  }
+  const start = calendarDay(data_inicio);
+  const end = calendarDay(data_fim);
+  const localDay = instant => {
+    const { era, year, month, day } = Object.fromEntries(formatter.formatToParts(instant).map(({ type, value }) => [type, value]));
+    const civilYear = era === 'BC' ? 1 - Number(year) : Number(year);
+    return civilYear * 10000 + Number(month) * 100 + Number(day);
+  };
+  return {
+    startUtc: start === null ? null : firstInstantOfDay(start, localDay),
+    endUtc: end === null ? null : firstInstantOfDay(end + DAY_MS, localDay),
+  };
+}
+
+function buildAuditQuery(tenant_id, { data_inicio, data_fim, startUtc, endUtc, busca, evento }) {
   let baseQuery = `
     FROM LogsAuditoria l
     LEFT JOIN Usuarios u ON l.usuario_id = u.id
-    WHERE l.tenant_id = ?
+    WHERE l.tenant_id = ? AND l.evento != 'SaaS: Inspeção de Arena'
   `;
   const params = [tenant_id];
 
-  if (data_inicio) {
+  if (startUtc) {
+    baseQuery += ` AND julianday(l.criado_em) >= julianday(?)`;
+    params.push(startUtc);
+  } else if (data_inicio) {
     baseQuery += ` AND DATE(l.criado_em) >= ?`;
     params.push(data_inicio);
   }
-  if (data_fim) {
+  if (endUtc) {
+    baseQuery += ` AND julianday(l.criado_em) < julianday(?)`;
+    params.push(endUtc);
+  } else if (data_fim) {
     baseQuery += ` AND DATE(l.criado_em) <= ?`;
     params.push(data_fim);
   }
@@ -47,34 +110,25 @@ function buildAuditQuery(tenant_id, { data_inicio, data_fim, busca, evento }) {
     }
   }
   if (busca) {
-    baseQuery += ` AND (u.nome LIKE ? OR l.detalhes LIKE ? OR l.evento LIKE ? OR l.ip LIKE ? OR (u.nome IS NULL AND ? = 'sistema'))`;
+    baseQuery += ` AND ((${tenantActorName}) LIKE ? OR l.detalhes LIKE ? OR l.evento LIKE ?
+      OR (${tenantActorIp}) LIKE ? OR ((${tenantActorName}) IS NULL AND ? = 'sistema'))`;
     params.push(`%${busca}%`, `%${busca}%`, `%${busca}%`, `%${busca}%`, busca.toLowerCase().trim());
   }
 
   return { baseQuery, params };
 }
 
-async function fetchAuditStats(tenant_id, data_inicio, data_fim, totalRegistros) {
-  let statsDateFilter = '';
-  const statsParams = [tenant_id];
-  if (data_inicio) {
-    statsDateFilter += ` AND DATE(criado_em) >= ?`;
-    statsParams.push(data_inicio);
-  }
-  if (data_fim) {
-    statsDateFilter += ` AND DATE(criado_em) <= ?`;
-    statsParams.push(data_fim);
-  }
+async function fetchAuditStats(tenant_id, period, totalRegistros) {
+  const { baseQuery, params } = buildAuditQuery(tenant_id, period);
 
   const stats = await db.getAsync(`
     SELECT 
       COUNT(*) as total,
-      SUM(CASE WHEN evento IN ('Login bem-sucedido', 'Logout', 'Tentativa de login falha') THEN 1 ELSE 0 END) as acessos,
-      SUM(CASE WHEN evento IN ('Pagamento Registrado', 'Desconto Aplicado', 'Estorno Realizado') THEN 1 ELSE 0 END) as financeiro,
-      SUM(CASE WHEN evento LIKE '%Usuário%' OR evento LIKE '%Cliente%' OR evento LIKE '%Quadra%' OR evento LIKE '%bloqueio%' OR evento LIKE '%Cancelamento%' THEN 1 ELSE 0 END) as cadastrais
-    FROM LogsAuditoria
-    WHERE tenant_id = ? ${statsDateFilter}
-  `, statsParams);
+      SUM(CASE WHEN l.evento IN ('Login bem-sucedido', 'Logout', 'Tentativa de login falha') THEN 1 ELSE 0 END) as acessos,
+      SUM(CASE WHEN l.evento IN ('Pagamento Registrado', 'Desconto Aplicado', 'Estorno Realizado') THEN 1 ELSE 0 END) as financeiro,
+      SUM(CASE WHEN l.evento LIKE '%Usuário%' OR l.evento LIKE '%Cliente%' OR l.evento LIKE '%Quadra%' OR l.evento LIKE '%bloqueio%' OR l.evento LIKE '%Cancelamento%' THEN 1 ELSE 0 END) as cadastrais
+    ${baseQuery}
+  `, params);
 
   return {
     total: stats?.total || totalRegistros,
@@ -88,12 +142,12 @@ const listarLogs = async (req, res) => {
   try {
     const { data_inicio, data_fim, busca, evento, pagina = 1, exportar } = req.query;
     const tenant_id = req.user.tenant_id;
-    
-    const { baseQuery, params } = buildAuditQuery(tenant_id, { data_inicio, data_fim, busca, evento });
+    const period = auditPeriod(req.query);
+    const { baseQuery, params } = buildAuditQuery(tenant_id, { ...period, busca, evento });
 
     if (exportar === 'true') {
       logAuditEvent(req.user.id, 'Exportação de Relatório', `Exportou relatório de auditoria (CSV) [Filtro: ${data_inicio || 'Início'} até ${data_fim || 'Hoje'}]`, req.ip);
-      const dataQuery = `SELECT l.*, u.nome as usuario_nome ${baseQuery} ORDER BY l.criado_em DESC LIMIT 10000`;
+      const dataQuery = `SELECT ${tenantLogFields} ${baseQuery} ORDER BY l.criado_em DESC LIMIT 10000`;
       const logs = await db.allAsync(dataQuery, params);
       return res.json(logs);
     }
@@ -105,10 +159,10 @@ const listarLogs = async (req, res) => {
     const totalRegistros = countResult.total || 0;
     const totalPaginas = Math.ceil(totalRegistros / limit);
 
-    const dataQuery = `SELECT l.*, u.nome as usuario_nome ${baseQuery} ORDER BY l.criado_em DESC LIMIT ? OFFSET ?`;
+    const dataQuery = `SELECT ${tenantLogFields} ${baseQuery} ORDER BY l.criado_em DESC LIMIT ? OFFSET ?`;
     const logs = await db.allAsync(dataQuery, [...params, limit, offset]);
 
-    const estatisticas = await fetchAuditStats(tenant_id, data_inicio, data_fim, totalRegistros);
+    const estatisticas = await fetchAuditStats(tenant_id, period, totalRegistros);
 
     res.json({
       logs,
@@ -118,6 +172,7 @@ const listarLogs = async (req, res) => {
       estatisticas
     });
   } catch (error) {
+    if (error.status === 400) return res.status(400).json({ error: publicError(error) });
     logger.error('Erro ao listar logs de auditoria:', error);
     res.status(500).json({ error: 'Erro interno ao buscar logs.' });
   }

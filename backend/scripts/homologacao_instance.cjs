@@ -15,7 +15,7 @@ function resolveInstance(args = process.argv.slice(2), projectRoot = root) {
   }
   return target;
 }
-const directories = ['backend/src', 'backend/scripts', 'backend/tests', 'scripts', 'frontend/src', 'frontend/tests', 'frontend/public', 'tela cliente/src', 'tela cliente/public'];
+const directories = ['backend/src', 'backend/scripts', 'backend/tests', 'scripts', 'frontend/src', 'frontend/tests', 'frontend/public', 'tela cliente/src', 'tela cliente/public', 'tests'];
 const files = ['package.json','package-lock.json', ...['backend','frontend','tela cliente'].flatMap(project =>
   ['package.json','package-lock.json','index.html','vite.config.ts','vitest.config.ts','vitest.config.mjs','tailwind.config.js',
     'postcss.config.js','tsconfig.json','tsconfig.app.json','tsconfig.node.json','eslint.config.js'].map(file => `${project}/${file}`))];

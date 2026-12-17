@@ -9,7 +9,7 @@ const policy = Object.freeze({
   'arena.manage': managers, 'courts.manage': managers, 'blocks.manage': managers,
   'gateway.manage': managers, 'gateway.disconnect': ['Administrador'],
   'gateway.reservation': [...staff, 'Cliente'], 'gateway.simulate': staff,
-  'reports.read': managers, 'subscription.manage': managers,
+  'reports.read': managers, 'subscription.manage': managers, 'subscription.cancel': ['Administrador'],
   'audit.read': ['Administrador'], 'reasons.manage': ['Administrador'],
   'athlete.self': ['Cliente'], 'master.manage': ['SuperAdmin'],
 });

@@ -43,7 +43,8 @@ const uploadsDir = require('./config/runtimePaths').uploadsDir();
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
-app.use('/uploads', (req,res,next)=>{ if(!/^\/[a-zA-Z0-9_.-]+\.(jpg|jpeg|png|webp)$/.test(req.path)) return res.sendStatus(404); res.set('Content-Security-Policy', "default-src 'none'; sandbox"); next(); }, express.static(uploadsDir, {dotfiles:'deny',index:false}));
+app.use('/uploads', (req,res,next)=>{ if(!/^\/[a-zA-Z0-9_.-]+\.(jpg|jpeg|png|webp)$/.test(req.path)) return res.sendStatus(404); res.set('Content-Security-Policy', "default-src 'none'; sandbox"); next(); },
+  require('./services/privacyDeletion').denyUpload, express.static(uploadsDir, {dotfiles:'deny',index:false}));
 app.use('/athlete', express.static(path.join(__dirname, '../../tela cliente/dist')));
 app.use(express.static(path.join(__dirname, '../../frontend/dist')));
 
@@ -63,8 +64,27 @@ app.use('/api/arenas', require('./routes/arenasRoutes'));
 app.use('/api/auditoria', require('./routes/auditoriaRoutes'));
 app.use('/api/relatorios', require('./routes/relatoriosRoutes'));
 app.use('/api/motivos', require('./routes/motivosRoutes'));
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'OK', message: 'CourtManager API rodando com sucesso.' });
+app.get('/api/health', async (req, res) => {
+  const db = require('./config/database');
+  res.set('Cache-Control', 'no-store');
+  try {
+    await db.ready;
+    const state = await db.getAsync(`SELECT
+      EXISTS(SELECT slug FROM Arenas) AS arenas,
+      EXISTS(SELECT activation_pending FROM Usuarios) AS usuarios,
+      EXISTS(SELECT token_hash FROM AuthSessions) AS sessoes,
+      EXISTS(SELECT grupo_id FROM Reservas) AS reservas,
+      EXISTS(SELECT gateway_estornado_ref FROM FaturasSaaS) AS faturas,
+      EXISTS(SELECT chave FROM ConfiguracoesSaaS) AS configuracoes,
+      EXISTS(SELECT state FROM SaasPixAttempts) AS pix,
+      EXISTS(SELECT version FROM SecurityMigrations WHERE version = 3) AS migrado`);
+    if (state?.migrado) {
+      return res.json({ status: 'OK', message: 'CourtManager API rodando com sucesso.' });
+    }
+  } catch {
+    // Keep database diagnostics out of the public health response.
+  }
+  res.status(503).json({ status: 'UNAVAILABLE', message: 'Serviço temporariamente indisponível.' });
 });
 
 app.use((err,req,res,next)=>{ if(res.headersSent) return next(err); res.status(err.status || 500).json({error:require('./utils/security').publicError(err, err.status && err.status<500 ? 'Requisicao invalida.' : 'Erro interno.')}); });

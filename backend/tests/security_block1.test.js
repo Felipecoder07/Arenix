@@ -64,13 +64,17 @@ it.each([actors.owner,actors.third,actors.master])('actor %s cannot use internal
 });
 
 it('a publicly registered administrator is refused by every mounted master operation',async()=>{
-  const body={nome:'New admin',email:'new-admin@example.test',senha:PASSWORD,perfil:'Administrador',arena_nome:'New arena'};
+  const { body: oferta } = await request(app).get('/api/auth/cadastro-comercial').expect(200);
+  const { id, valor_mensal } = await db.getAsync("SELECT id, valor_mensal FROM PlanosSaaS WHERE nome='Basic'");
+  const body={nome:'New admin',email:'new-admin@example.test',senha:PASSWORD,perfil:'Administrador',arena_nome:'New arena',trial_dias_confirmados:oferta.trial_dias,plano_id:id,ciclo:'mensal',valor_confirmado_centavos:valor_mensal};
   expect((await request(app).post('/api/auth/register').send(body)).status).toBe(201);
   const response=await request(app).post('/api/auth/login').send({email:body.email,senha:PASSWORD});
   expect(response.status).toBe(200);
   const pairs=response.headers['set-cookie'].map(value=>value.split(';')[0]);
   const session={cookie:pairs.join('; '),csrf:pairs.find(value=>value.startsWith('cm_csrf=')).split('=')[1]};
-  const routes=require('../src/routes/saasRoutes').stack.filter(layer=>layer.route && layer.route.path!=='/webhook-pagamento');
+  const providerWebhooks = new Set(['/webhook-pagamento', '/webhook-pagamento/orders']);
+  const routes = require('../src/routes/saasRoutes').stack
+    .filter(layer => layer.route && !providerWebhooks.has(layer.route.path));
   expect(routes.length).toBeGreaterThan(20);
   for(const {route} of routes) for(const method of Object.keys(route.methods)) {
     const url='/api/saas'+route.path.replace(':id','1').replace(':key','mp_master_access_token');
@@ -131,6 +135,7 @@ it('upgrading legacy memberships defaults to unverified and preserves every row'
     require('../src/utils/transactions').installTransactions(isolated);
     await isolated.runAsync('CREATE TABLE Usuarios(id INTEGER,two_factor_secret TEXT,reset_password_token TEXT,reset_password_expires INTEGER)');
     await isolated.runAsync('CREATE TABLE ClientMemberships(usuario_id INTEGER,tenant_id INTEGER,cliente_id INTEGER)');
+    await isolated.runAsync('CREATE TABLE Pagamentos(id INTEGER PRIMARY KEY,reserva_id INTEGER NOT NULL,valor INTEGER NOT NULL,metodo TEXT NOT NULL)');
     await isolated.runAsync('INSERT INTO ClientMemberships VALUES(2,1,1)');
     await require('../src/config/securitySchema').ensureSecuritySchema(isolated);
     expect(await isolated.allAsync('SELECT * FROM ClientMemberships')).toEqual([
@@ -173,6 +178,43 @@ it('account deletion cannot erase a client linked only by unverified legacy data
   expect(response.status).toBe(200);
   expect(await db.getAsync('SELECT * FROM Clientes WHERE id=1')).toEqual(before);
   expect((await db.getAsync('SELECT ativo FROM Usuarios WHERE id=2')).ativo).toBe(0);
+});
+
+it('RT-04 confirma a prova de senha e preserva reservas e pagamentos ao desativar a conta entre arenas', async () => {
+  const path = '/api/public/tenant/arena-a/excluir-conta';
+  const account = await login(actors.owner);
+  const secondSession = await login(actors.owner);
+  const unrelated = await db.getAsync('SELECT * FROM Clientes WHERE id=3');
+  const client = await db.runAsync("INSERT INTO Clientes(tenant_id,nome,email,telefone,cpf) VALUES(2,'Atleta','vinculo@example.test','11900000009','99999999999')");
+  await db.runAsync('INSERT INTO ClientMemberships(usuario_id,tenant_id,cliente_id,verified) VALUES(?,2,?,1)', [actors.owner, client.lastID]);
+  await db.runAsync("INSERT INTO Pagamentos(reserva_id,valor,metodo) VALUES(1,10000,'Pix')");
+  const reservations = () => db.allAsync('SELECT * FROM Reservas ORDER BY id');
+  const payments = () => db.allAsync('SELECT * FROM Pagamentos ORDER BY id');
+  const previousReservations = await reservations();
+  const previousPayments = await payments();
+
+  await request(app).post(path).send({ senha: PASSWORD }).expect(401);
+  await request(app).post(path).set('Cookie', account.cookie).send({ senha: PASSWORD }).expect(403);
+  for (const senha of [undefined, '', 'senha incorreta', 'a'.repeat(73)]) {
+    await auth(request(app).post(path), account).send({ senha }).expect(403);
+  }
+  expect(await db.getAsync('SELECT ativo FROM Usuarios WHERE id=?', [actors.owner])).toEqual({ ativo: 1 });
+  await auth(request(app).get('/api/public/tenant/arena-b/meu-perfil'), secondSession).expect(200);
+
+  const deletion = await Promise.all([account, secondSession].map(session =>
+    auth(request(app).post(path), session).send({ senha: PASSWORD })));
+  expect(deletion.map(result => result.status).sort()).toEqual([200, 401]);
+  expect(await db.getAsync('SELECT ativo FROM Usuarios WHERE id=?', [actors.owner])).toEqual({ ativo: 0 });
+  for (const id of [1, client.lastID]) {
+    expect(await db.getAsync('SELECT nome,email,telefone,cpf,ativo FROM Clientes WHERE id=?', [id]))
+      .toEqual({ nome: 'Conta removida', email: null, telefone: null, cpf: null, ativo: 0 });
+  }
+  for (const session of [account, secondSession]) {
+    await auth(request(app).get('/api/public/tenant/arena-b/meu-perfil'), session).expect(401);
+  }
+  expect(await db.getAsync('SELECT * FROM Clientes WHERE id=3')).toEqual(unrelated);
+  expect(await reservations()).toEqual(previousReservations);
+  expect(await payments()).toEqual(previousPayments);
 });
 
 it('omitted, null and blank credentials preserve previous values; removal requires current master password',async()=>{

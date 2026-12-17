@@ -1,9 +1,10 @@
 const db = require('../config/database');
 const bcrypt = require('bcrypt');
 const crypto = require('node:crypto');
-const { issueSession } = require('../services/sessionService');
+const { issueSession, createSession, setSessionCookies } = require('../services/sessionService');
 const { membership } = require('../services/clientAccessService');
 const { createChallenge, resetWithChallenge } = require('../services/recoveryService');
+const googleIdentityPrivacy = require('../services/googleIdentityPrivacy');
 const { passwordError, httpError, secret } = require('../utils/security');
 const { ensureSecuritySchema } = require('../config/securitySchema');
 const safe = handler => async (req,res) => {
@@ -22,7 +23,10 @@ async function finishLogin(user, arena, req, res, status=200) {
   if (user.perfil !== 'Cliente' || user.ativo === 0) throw httpError(403,'Use o portal correspondente à sua conta.');
   const client = await membership(user,arena.id,true);
   await issueSession(user,req,res);
-  res.status(status).json({ usuario:{ id:user.id,nome:user.nome,email:user.email,telefone:client.telefone || '',avatar_url:client.avatar_url || '' } });
+  res.status(status).json({ usuario: athleteProfile(user, client) });
+}
+function athleteProfile(user, client) {
+  return { id: user.id, nome: user.nome, email: user.email, telefone: client.telefone || '', avatar_url: client.avatar_url || '' };
 }
 const loginAtletaPublico = safe(async (req,res) => {
   const arena = await arenaFor(req), email = emailOf(req.body.email);
@@ -50,23 +54,45 @@ const googleAuthAtletaPublico = safe(async (req,res) => {
   let payload;
   try { payload=(await new OAuth2Client().verifyIdToken({idToken:req.body.credential,audience:process.env.GOOGLE_CLIENT_ID})).getPayload(); }
   catch { throw httpError(401,'Identidade Google inválida.'); }
-  if (!payload?.sub || payload.email_verified!==true || typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now()/1000)) throw httpError(401,'E-mail Google não verificado.');
-  const email=emailOf(payload.email);
-  await ensureSecuritySchema(db);
-  const identity=await db.getAsync("SELECT usuario_id FROM ExternalIdentities WHERE provider='google' AND subject=?",[payload.sub]);
-  let user=identity ? await db.getAsync('SELECT id, nome, email, perfil, ativo FROM Usuarios WHERE id=?',[identity.usuario_id]) : null;
-  if (!identity) {
-    user=await db.getAsync('SELECT id, nome, email, senha_hash, perfil, ativo, two_factor_secret FROM Usuarios WHERE LOWER(email)=?',[email]);
-    if (user && (typeof req.body.senha !== 'string' || Buffer.byteLength(req.body.senha,'utf8')>72 || !await bcrypt.compare(req.body.senha,user.senha_hash))) throw httpError(409,'Entre com sua senha para vincular esta conta Google.');
-    if (user && user.perfil!=='Cliente') throw httpError(403,'Use o portal administrativo.');
-    if (!user) {
-      const inserted=await db.runAsync("INSERT INTO Usuarios(nome,email,senha_hash,perfil,ativo) VALUES(?,?,?,'Cliente',1)",[String(payload.name||email).slice(0,150),email,await bcrypt.hash(secret(),12)]);
-      user=await db.getAsync('SELECT id, nome, email, perfil, ativo FROM Usuarios WHERE id=?',[inserted.lastID]);
-    }
-    await db.runAsync("INSERT INTO ExternalIdentities(provider,subject,usuario_id) VALUES('google',?,?)",[payload.sub,user.id]);
+  if (typeof payload?.sub !== 'string' || !payload.sub.trim() || payload.email_verified !== true ||
+      typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now()/1000)) {
+    throw httpError(401, 'E-mail Google não verificado.');
   }
-  await finishLogin(user,arena,req,res);
+  await ensureSecuritySchema(db);
+  const { user, client, session } = await db.transaction(async () => {
+    // The deletion stages its block under the same transaction lock.
+    await googleIdentityPrivacy.assertAllowed(payload.sub);
+    const email = emailOf(payload.email);
+    const identity = await db.getAsync("SELECT usuario_id FROM ExternalIdentities WHERE provider='google' AND subject=?", [payload.sub]);
+    const user = identity
+      ? await db.getAsync('SELECT id, nome, email, perfil, ativo FROM Usuarios WHERE id=?', [identity.usuario_id])
+      : await linkGoogleAccount(payload, email, req.body.senha);
+    if (!user || user.ativo !== 1) throw httpError(403, googleIdentityPrivacy.refusal);
+    if (user.perfil !== 'Cliente') throw httpError(403, 'Use o portal correspondente à sua conta.');
+    const client = await membership(user, arena.id, true);
+    const session = await createSession(user, req);
+    return { user, client, session };
+  });
+  setSessionCookies(res, session);
+  res.json({ usuario: athleteProfile(user, client) });
 });
+async function linkGoogleAccount(payload, email, password) {
+  let user = await db.getAsync('SELECT id, nome, email, senha_hash, perfil, ativo, two_factor_secret FROM Usuarios WHERE LOWER(email)=?', [email]);
+  if (user) {
+    if (typeof password !== 'string' || Buffer.byteLength(password, 'utf8') > 72 ||
+        !await bcrypt.compare(password, user.senha_hash)) {
+      throw httpError(409, 'Entre com sua senha para vincular esta conta Google.');
+    }
+    if (user.perfil !== 'Cliente') throw httpError(403, 'Use o portal administrativo.');
+    if (user.ativo !== 1) throw httpError(403, googleIdentityPrivacy.refusal);
+  } else {
+    const result = await db.runAsync("INSERT INTO Usuarios(nome,email,senha_hash,perfil,ativo) VALUES(?,?,?,'Cliente',1)",
+      [String(payload.name || email).slice(0, 150), email, await bcrypt.hash(secret(), 12)]);
+    user = await db.getAsync('SELECT id, nome, email, perfil, ativo FROM Usuarios WHERE id=?', [result.lastID]);
+  }
+  await db.runAsync("INSERT INTO ExternalIdentities(provider,subject,usuario_id) VALUES('google',?,?)", [payload.sub, user.id]);
+  return user;
+}
 const getPerfilAtleta = safe(async (req,res) => {
   const arena=await arenaFor(req), client=await membership(req.user,arena.id,true);
   res.json({perfil:{id:req.user.id,nome:client.nome,email:req.user.email,telefone:client.telefone||'',cpf:client.cpf||'',avatar_url:client.avatar_url||''}});

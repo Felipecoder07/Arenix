@@ -10,7 +10,7 @@ Instale as dependências conforme o [README](../../README.md) e execute na raiz:
 npm run validate
 ```
 
-O script executa dez etapas: testes do backend, painel e portal; tipos, builds e lint de ambas as interfaces; inspeção de arquivos públicos. Os testes recebem NODE_ENV=test e credenciais SMTP desabilitadas. O backend seleciona SQLite em memória no ambiente de testes.
+O script executa doze etapas. Roda os testes do backend, painel, portal e operação, verifica tipos e lint, compila os dois frontends, testa os builds em uma instância local e inspeciona os arquivos públicos. As suítes de aplicação usam `NODE_ENV=test`, SMTP de teste e SQLite em memória. Os ensaios de inicialização e restauração usam configuração efêmera e bancos temporários. [Central de testes](../../tests/README.md)
 
 Os logs e summary.json são gravados em artifacts/homologacao/, com commit, duração, resultado e verificação de alterações dos fontes. O processo retorna falha se alguma etapa não passar ou se os fontes mudarem durante a execução. O relatório não aprova produção automaticamente.
 

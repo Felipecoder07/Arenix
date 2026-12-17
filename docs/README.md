@@ -18,6 +18,7 @@ Reorganizada em 05/11/2026. Os guias abaixo distinguem implementação, critéri
 - [Regras de pagamentos](produto/regras_pagamentos.md).
 - [Troca de plano](produto/TROCA_PLANO_IMPLEMENTACAO.md): implementação registrada em 15/10, com homologação externa pendente.
 - [Calendário compartilhado](desenvolvimento/CALENDARIO_UI.md).
+- [Avisos de reservas e pagamentos](produto/avisos-agenda.md).
 - [Testes E2E](qualidade/functional-e2e.md).
 
 ## Operação e integrações

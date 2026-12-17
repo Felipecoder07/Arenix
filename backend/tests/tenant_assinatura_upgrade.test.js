@@ -185,9 +185,10 @@ describe('Testes de Integração — Upgrade Self-Service de Planos SaaS (Módul
     expect(res.body.pago).toBe(true);
   });
 
-  it('5. Upgrade com Ciclo Anual — Deve calcular o valor anual com desconto (12 meses)', async () => {
-    const planoPro = await db.getAsync("SELECT id, valor_mensal, valor_anual FROM PlanosSaaS WHERE nome = 'Pro'");
-    const precoEsperado = parseFloat(((planoPro.valor_anual > 0 ? planoPro.valor_anual : planoPro.valor_mensal * 0.8) * 12).toFixed(2));
+  it('5. Ciclo anual cobra o preço cadastrado e credita o período mensal já pago', async () => {
+    const planoPro = await db.getAsync("SELECT id, valor_anual FROM PlanosSaaS WHERE nome = 'Pro'");
+    const anterior = await db.getAsync("SELECT valor FROM FaturasSaaS WHERE tenant_id=? AND status='Paga'", [arenaId]);
+    const precoAnual = planoPro.valor_anual * 12;
 
     const reqApi = request(app).post('/api/tenant/assinatura/solicitar-upgrade');
     const res = await auth(reqApi, adminSession)
@@ -195,7 +196,8 @@ describe('Testes de Integração — Upgrade Self-Service de Planos SaaS (Módul
 
     expect(res.status).toBe(200);
     expect(res.body.ciclo).toBe('anual');
-    expect(res.body.valor).toBe(precoEsperado / 100);
+    expect(res.body).toMatchObject({ tipo: 'novo_ciclo', recorrencia_centavos: precoAnual, credito_centavos: anterior.valor });
+    expect(res.body.valor).toBe((precoAnual - anterior.valor) / 100);
     expect(res.body.descricao).toContain('Anual');
   });
 

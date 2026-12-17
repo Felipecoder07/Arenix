@@ -1,5 +1,5 @@
 import { apiFetch as fetch } from '../utils/apiFetch';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, type FormEvent } from 'react';
 import { User, Phone, Lock, Eye, EyeOff, Loader2, AlertCircle, CheckCircle, X, Shield, CreditCard, Trash2, KeyRound, Camera, BadgeCheck, LogOut } from 'lucide-react';
 import { maskPhone, maskCPF } from '../lib/format';
 
@@ -14,9 +14,14 @@ interface Props {
   onClose: () => void;
   onUpdate: (updated: { name: string; phone: string }) => void;
   onLogout?: () => void;
+  onRecoverPassword: () => void;
+  onSessionExpired: () => void;
+  onAccountDeleted: () => void;
 }
 
-export default function MyProfileModal({ slug, athlete, open, onClose, onUpdate, onLogout }: Readonly<Props>) {
+export default function MyProfileModal({
+  slug, athlete, open, onClose, onUpdate, onLogout, onRecoverPassword, onSessionExpired, onAccountDeleted,
+}: Readonly<Props>) {
   const [name, setName] = useState(athlete.name);
   const [phone, setPhone] = useState(athlete.phone);
   const [cpf, setCpf] = useState('');
@@ -43,8 +48,20 @@ export default function MyProfileModal({ slug, athlete, open, onClose, onUpdate,
 
   // Estados exclusão LGPD
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
   const [deletingLoading, setDeletingLoading] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const deletePasswordInput = useRef<HTMLInputElement>(null);
+  const deleting = useRef(false);
+
+  useEffect(() => {
+    const dialog = deleteDialog.current;
+    if (!open || !showDeleteModal || !dialog) return;
+    dialog.showModal();
+    deletePasswordInput.current?.focus();
+    return () => dialog.close();
+  }, [open, showDeleteModal]);
 
   useEffect(() => {
     if (!open) return;
@@ -236,35 +253,44 @@ export default function MyProfileModal({ slug, athlete, open, onClose, onUpdate,
     }
   };
 
-  // Handler para Exclusão de Conta LGPD
-  const handleDeleteAccount = async () => {
+  const closeDeleteModal = () => {
+    setDeletePassword('');
+    setDeleteError(null);
+    setShowDeleteModal(false);
+  };
+
+  const handleDeleteAccount = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!deletePassword || deleting.current) return;
+    deleting.current = true;
     setDeletingLoading(true);
     setDeleteError(null);
     try {
-
       const res = await fetch(`${BACKEND_URL}/api/public/tenant/${slug}/excluir-conta`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',},
-        body: JSON.stringify({
-          phone: athlete.phone,
-          email: athlete.email
-        })
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ senha: deletePassword }),
       });
+      if (res.status === 401) {
+        closeDeleteModal();
+        onSessionExpired();
+        return;
+      }
       const data = await res.json();
       if (res.ok && data.success) {
-        localStorage.removeItem('athlete_profile');
-        setShowDeleteModal(false);
-        setTimeout(() => {
-          onClose();
-          window.location.reload();
-        }, 800);
+        closeDeleteModal();
+        onAccountDeleted();
       } else {
+        if (res.status === 403) {
+          setDeletePassword('');
+          deletePasswordInput.current?.focus();
+        }
         setDeleteError(data.error || 'Erro ao excluir a conta. Tente novamente.');
       }
     } catch {
       setDeleteError('Falha de conexão com o servidor.');
     } finally {
+      deleting.current = false;
       setDeletingLoading(false);
     }
   };
@@ -545,7 +571,7 @@ export default function MyProfileModal({ slug, athlete, open, onClose, onUpdate,
 
               <button
                 type="button"
-                onClick={() => { setShowDeleteModal(true); setDeleteError(null); }}
+                onClick={() => setShowDeleteModal(true)}
                 className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-rose-300 bg-white hover:bg-rose-100/50 text-rose-700 font-bold text-xs h-10 active:scale-[0.98] transition shadow-2xs"
               >
                 <Trash2 size={14} />
@@ -559,54 +585,86 @@ export default function MyProfileModal({ slug, athlete, open, onClose, onUpdate,
 
       {/* Modal de Confirmação de Exclusão LGPD */}
       {showDeleteModal && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-charcoal/70 backdrop-blur-sm animate-fadeIn">
-          <div className="bg-cream rounded-3xl p-5 max-w-sm w-full shadow-2xl space-y-4 animate-scaleIn">
+        <dialog
+          ref={deleteDialog}
+          aria-labelledby="delete-account-title"
+          aria-describedby="delete-account-description"
+          onCancel={event => {
+            event.preventDefault();
+            if (!deleting.current) closeDeleteModal();
+          }}
+          className="m-auto max-h-[90vh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto rounded-3xl border border-edge bg-cream p-5 text-charcoal shadow-2xl backdrop:bg-charcoal/70 backdrop:backdrop-blur-sm animate-scaleIn"
+        >
+          <form onSubmit={handleDeleteAccount} className="space-y-4">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-2xl bg-rose-100 flex items-center justify-center shrink-0">
                 <Trash2 size={22} className="text-rose-600" />
               </div>
               <div>
-                <h3 className="font-bold text-charcoal text-base">Excluir Conta (LGPD)</h3>
+                <h3 id="delete-account-title" className="font-bold text-charcoal text-base">Excluir Conta (LGPD)</h3>
                 <p className="text-xs text-muted">Ação permanente e irreversível</p>
               </div>
             </div>
 
-            <div className="bg-white p-3.5 rounded-2xl border border-edge space-y-2 text-xs text-charcoal/90">
-              <p className="font-bold text-rose-700">Deseja realmente apagar seu cadastro?</p>
+            <div id="delete-account-description" className="bg-white p-3.5 rounded-2xl border border-edge space-y-2 text-xs text-charcoal/90">
               <p className="leading-relaxed">
-                Em conformidade com a LGPD, seus dados pessoais (nome, e-mail, telefone e CPF) serão <strong>excluídos permanentemente</strong> do sistema.
-              </p>
-              <p className="text-[11px] text-muted pt-1 border-t border-edge/60">
-                Os registros de reservas passadas serão mantidos de forma <strong>100% anônima</strong> para fins fiscais da arena.
+                Sua conta será desativada e os dados pessoais dos cadastros vinculados serão removidos.
+                O histórico de reservas e pagamentos será preservado.
               </p>
             </div>
 
+            <div className="space-y-2">
+              <label htmlFor="delete-account-password" className="block text-xs font-bold text-charcoal">Senha atual</label>
+              <input
+                id="delete-account-password"
+                ref={deletePasswordInput}
+                type="password"
+                autoComplete="current-password"
+                required
+                readOnly={deletingLoading}
+                value={deletePassword}
+                aria-describedby={deleteError ? 'delete-account-error' : undefined}
+                onChange={event => {
+                  setDeletePassword(event.target.value);
+                  setDeleteError(null);
+                }}
+                className="w-full rounded-xl border border-edge bg-white px-3 py-2.5 text-sm"
+              />
+              <button type="button" disabled={deletingLoading} onClick={() => {
+                closeDeleteModal();
+                onRecoverPassword();
+              }} className="text-xs font-semibold text-available-text underline disabled:opacity-50">
+                Criar ou recuperar senha
+              </button>
+            </div>
+
             {deleteError && (
-              <div className="flex items-start gap-2 rounded-xl bg-error-bg px-3 py-2 text-xs text-error-text">
-                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+              <div role="alert" id="delete-account-error" className="flex items-start gap-2 rounded-xl bg-error-bg px-3 py-2 text-xs text-error-text">
+                <AlertCircle size={14} aria-hidden="true" className="shrink-0 mt-0.5" />
                 <span>{deleteError}</span>
               </div>
             )}
 
             <div className="flex items-center justify-end gap-2.5">
               <button
-                onClick={() => setShowDeleteModal(false)}
+                type="button"
+                onClick={closeDeleteModal}
                 disabled={deletingLoading}
                 className="px-4 py-2.5 text-xs font-bold text-muted hover:text-charcoal transition"
               >
                 Cancelar
               </button>
               <button
-                onClick={handleDeleteAccount}
-                disabled={deletingLoading}
+                type="submit"
+                disabled={!deletePassword || deletingLoading}
                 className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-2 shadow-sm transition disabled:opacity-50"
               >
                 {deletingLoading ? <Loader2 size={16} className="animate-spin" /> : <Trash2 size={15} />}
                 Confirmar Exclusão
               </button>
             </div>
-          </div>
-        </div>
+          </form>
+        </dialog>
       )}
     </div>
   );

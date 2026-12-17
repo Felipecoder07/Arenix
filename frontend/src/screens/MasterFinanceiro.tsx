@@ -1,24 +1,36 @@
 import type { SaaSPlan, SaaSInvoice } from '../types/api';
 import { MasterPageHeader as PageHeader } from '../components/MasterPageHeader';
 import { apiFetch as fetch } from '../utils/apiFetch';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Pencil, Wallet, Clock, CheckCircle, Download, Plus, TrendingUp } from 'lucide-react';
 import { Card, Badge, Button, Modal, Field, Input, ConfirmModal } from '../components/ui';
 import { exportMasterCsv } from '../utils/masterExport';
 import { MasterRevenueChart } from '../components/MasterRevenueChart';
+import { MasterInvoiceReconciliation } from '../components/MasterInvoiceReconciliation';
 import { formatBRL, formatDate } from '../data/mock';
+import { annualEquivalentFromDiscount, annualPricing } from '../utils/annualPricing';
+
+async function readFinanceData(path: string) {
+  const response = await fetch(`/api/saas/${path}`);
+  if (!response.ok) throw new Error(`Falha ao carregar ${path}`);
+  return response.json();
+}
 
 export function MasterFinanceiro() {
   const [billingPolicy, setBillingPolicy] = useState<{ days: number; today: string } | null>(null);
   const [editPlan, setEditPlan] = useState<(Omit<SaaSPlan, 'valor_mensal' | 'valor_anual'> & { valor_mensal: string; valor_anual: string }) | null>(null);
+  const [discountInput, setDiscountInput] = useState('');
+  const [discountError, setDiscountError] = useState('');
   const [planos, setPlanos] = useState<SaaSPlan[]>([]);
   const [faturas, setFaturas] = useState<SaaSInvoice[]>([]);
   const [filtroStatus, setFiltroStatus] = useState<string>('todas');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [payTarget, setPayTarget] = useState<SaaSInvoice | null>(null);
+  const [reconciliationTarget, setReconciliationTarget] = useState<SaaSInvoice | null>(null);
   const [metrics, setMetrics] = useState({
-    mrr: 0,
-    mrrVariacao: 0,
+    mrr: null as number | null,
+    mrrVariacao: null as number | null,
     faturamentoHistorico: [] as Array<{ month: string; total: number }>
   });
 
@@ -46,32 +58,47 @@ export function MasterFinanceiro() {
     return Number.parseFloat(clean) || 0;
   };
 
-  const loadData = async () => {
-    try {
-      const headers = {};
-      
-      const [faturasRes, metricsRes, planosRes, config] = await Promise.all([
-        fetch('/api/saas/faturas', { headers }).then(r => r.json()),
-        fetch('/api/saas/metrics', { headers }).then(r => r.json()),
-        fetch('/api/saas/planos', { headers }).then(r => r.json()),
-        fetch('/api/saas/configuracoes', { headers }).then(r => r.ok ? r.json() : null)
-      ]);
-      setBillingPolicy(config && Number.isInteger(config.dias_tolerancia_bloqueio) && config.data_faturamento
-        ? { days: config.dias_tolerancia_bloqueio, today: config.data_faturamento } : null);
+  const monthlyCents = Math.round(parseCurrencyToFloat(editPlan?.valor_mensal ?? '') * 100);
+  const annualEquivalentCents = Math.round(parseCurrencyToFloat(editPlan?.valor_anual ?? '') * 100);
+  const pricePreview = annualPricing(monthlyCents, annualEquivalentCents);
+  const showAnnualPricing = editPlan && !/^(enterprise|empresa)$/i.test(editPlan.nome.trim())
+    && (monthlyCents > 0 || annualEquivalentCents > 0);
 
-      setFaturas(faturasRes);
-      setPlanos(planosRes);
-      setMetrics({
-        mrr: metricsRes.totalReceitaSaaS || 0,
-        mrrVariacao: metricsRes.mrrVariacao || 0,
-        faturamentoHistorico: metricsRes.faturamentoHistorico || []
-      });
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
+  function applyAnnualDiscount() {
+    if (!editPlan) return;
+    const annualCents = annualEquivalentFromDiscount(monthlyCents, discountInput);
+    if (annualCents === null) {
+      setDiscountError('Informe um desconto de 0% a menos de 100%, com até duas casas decimais, que deixe o valor de pelo menos R$ 0,01 por mês.');
+      return;
     }
-  };
+    setDiscountError('');
+    setEditPlan({ ...editPlan, valor_anual: formatFloatToCurrencyInput(annualCents / 100) });
+  }
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    const [invoices, indicators, plans, billing] = await Promise.allSettled(
+      ['faturas', 'metrics', 'planos', 'configuracoes'].map(readFinanceData),
+    );
+    const missing: string[] = [];
+    if (invoices.status === 'fulfilled' && Array.isArray(invoices.value)) setFaturas(invoices.value);
+    else missing.push('faturas');
+    if (plans.status === 'fulfilled' && Array.isArray(plans.value)) setPlanos(plans.value);
+    else missing.push('planos');
+    if (indicators.status === 'fulfilled' && typeof indicators.value?.totalReceitaSaaS === 'number') {
+      const metricsRes = indicators.value;
+      setMetrics({
+        mrr: metricsRes.totalReceitaSaaS,
+        mrrVariacao: typeof metricsRes.mrrVariacao === 'number' ? metricsRes.mrrVariacao : null,
+        faturamentoHistorico: Array.isArray(metricsRes.faturamentoHistorico) ? metricsRes.faturamentoHistorico : [],
+      });
+    } else missing.push('indicadores');
+    if (billing.status === 'fulfilled' && Number.isInteger(billing.value?.dias_tolerancia_bloqueio) && billing.value?.data_faturamento) {
+      setBillingPolicy({ days: billing.value.dias_tolerancia_bloqueio, today: billing.value.data_faturamento });
+    }
+    setLoadError(missing.length ? `Não foi possível atualizar ${missing.join(', ')}.` : '');
+    setLoading(false);
+  }, []);
 
   const handleSavePlan = async () => {
     if (!editPlan) return;
@@ -105,7 +132,7 @@ export function MasterFinanceiro() {
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [loadData]);
 
   const handlePay = async (faturaId: number) => {
     try {
@@ -146,9 +173,12 @@ export function MasterFinanceiro() {
         actions={<><Button variant="ghost" onClick={() => exportMasterCsv('faturas.csv', [['Arena', 'Fatura', 'Vencimento', 'Valor', 'Status'], ...faturasFiltradas.map(f => [f.arena_nome, f.id, f.data_vencimento, f.valor, f.status])])}><Download size={13} /> Exportar</Button><Button variant="primary" onClick={() => document.getElementById('master-invoices')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}><Plus size={14} /> Ver faturas para pagamento</Button></>}
       />
 
+      {loadError && <div className="flex items-center gap-3 mb-3"><p role="alert" className="text-sm text-danger">{loadError}</p>
+        <Button variant="secondary" size="sm" disabled={loading} onClick={() => void loadData()}>Tentar novamente</Button></div>}
+
       {/* MRR + history */}
       <div className="master-finance-summary">
-        <section className="master-finance-mrr"><header><span>MRR DA PLATAFORMA</span><TrendingUp size={18} /></header><strong>{formatBRL(metrics.mrr)}</strong><p><span>{metrics.mrrVariacao >= 0 ? '↗' : '↘'} {metrics.mrrVariacao.toLocaleString('pt-BR')}%</span> vs. mês anterior</p><footer><span>Receita recorrente mensal</span><span>ARR · {formatBRL(metrics.mrr * 12)}</span></footer></section>
+        <section className="master-finance-mrr"><header><span>MRR DA PLATAFORMA</span><TrendingUp size={18} /></header><strong>{metrics.mrr === null ? '—' : formatBRL(metrics.mrr)}</strong><p>{metrics.mrrVariacao === null ? 'Comparativo mensal indisponível' : <><span>{metrics.mrrVariacao >= 0 ? '↗' : '↘'} {metrics.mrrVariacao.toLocaleString('pt-BR')}%</span> vs. mês anterior</>}</p><footer><span>Receita recorrente mensal</span>{metrics.mrr !== null && <span>ARR · {formatBRL(metrics.mrr * 12)}</span>}</footer></section>
         <Card className="master-finance-history master-soft">
           <div className="flex items-center justify-between mb-3">
             <div>
@@ -204,14 +234,15 @@ export function MasterFinanceiro() {
                       )}
                     </div>
                   </div>
-                  <Button size="sm" variant="ghost" onClick={() => setEditPlan({
-                    id: p.id,
-                    nome: p.nome,
-                    valor_mensal: formatFloatToCurrencyInput(p.valor_mensal),
-                    valor_anual: formatFloatToCurrencyInput(p.valor_anual || 0),
-                    max_quadras: p.max_quadras,
-                    max_usuarios: p.max_usuarios
-                  })}><Pencil size={13} /> Editar</Button>
+                  <Button size="sm" variant="ghost" onClick={() => {
+                    setDiscountInput('');
+                    setDiscountError('');
+                    setEditPlan({
+                      ...p,
+                      valor_mensal: formatFloatToCurrencyInput(p.valor_mensal),
+                      valor_anual: formatFloatToCurrencyInput(p.valor_anual || 0),
+                    });
+                  }}><Pencil size={13} /> Editar</Button>
                 </div>
                 <div className="master-plan-limits"><span>{p.max_quadras} quadras</span><span>{p.max_usuarios} usuários</span></div>
               </Card>
@@ -306,11 +337,14 @@ export function MasterFinanceiro() {
                       </td>
                       <td className="px-5 py-3"><Badge status={getStatusColor(f.status)}>{f.status}</Badge></td>
                       <td className="px-5 py-3 text-right">
-                        {f.status !== 'Paga' ? (
-                          <Button size="sm" variant="ghost" onClick={() => setPayTarget(f)}>Registrar pagamento</Button>
-                        ) : (
-                          <span className="text-success text-sm font-medium flex items-center justify-end gap-1"><CheckCircle size={13}/> Pago em {formatDate(f.data_pagamento)}</span>
-                        )}
+                        <div className="flex flex-wrap items-center justify-end gap-1">
+                          <Button size="sm" variant="ghost" aria-label={`Detalhes da fatura #${f.id}`} onClick={() => setReconciliationTarget(f)}>Detalhes</Button>
+                          {f.status !== 'Paga' ? (
+                            <Button size="sm" variant="ghost" onClick={() => setPayTarget(f)}>Registrar pagamento</Button>
+                          ) : (
+                            <span className="text-success text-sm font-medium flex items-center justify-end gap-1"><CheckCircle size={13}/> Pago em {formatDate(f.data_pagamento)}</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -343,10 +377,13 @@ export function MasterFinanceiro() {
                 <Input 
                   type="text" 
                   value={editPlan.valor_mensal} 
-                  onChange={(e) => setEditPlan({ ...editPlan, valor_mensal: formatCurrencyInput(e.target.value) })}
+                  onChange={(e) => {
+                    setDiscountError('');
+                    setEditPlan({ ...editPlan, valor_mensal: formatCurrencyInput(e.target.value) });
+                  }}
                 />
               </Field>
-              <Field label="Preço anual (R$)">
+              <Field label="Valor por mês no plano anual (R$)">
                 <Input 
                   type="text" 
                   value={editPlan.valor_anual} 
@@ -355,8 +392,46 @@ export function MasterFinanceiro() {
               </Field>
             </div>
             <p className="text-[11px] text-muted -mt-2">
-              💡 Digite <strong>0,00</strong> em ambos os preços para marcar o plano como <strong>Sob consulta</strong> (múltiplas unidades).
+              Use <strong>0,00</strong> nos dois preços para deixar o plano sob consulta.
             </p>
+            {showAnnualPricing && (
+              <div className="space-y-3 rounded-xl border border-border-passive bg-cream/40 p-3 sm:p-4">
+                {monthlyCents > 0 && (
+                  <div className="flex flex-wrap items-end gap-2">
+                    <div className="min-w-[150px] flex-1">
+                      <Field label="Calcular pelo desconto (%)">
+                        <Input type="text" inputMode="decimal" placeholder="Ex. 20"
+                          value={discountInput} aria-invalid={!!discountError}
+                          aria-describedby={discountError ? 'annual-discount-error' : undefined}
+                          onChange={(event) => {
+                            setDiscountInput(event.target.value);
+                            setDiscountError('');
+                          }}
+                        />
+                      </Field>
+                    </div>
+                    <Button type="button" variant="secondary" onClick={applyAnnualDiscount}>Aplicar desconto</Button>
+                  </div>
+                )}
+                {discountError && <p id="annual-discount-error" role="alert" className="text-xs text-danger">{discountError}</p>}
+                <dl aria-live="polite" className="grid grid-cols-2 gap-3 text-sm">
+                  <div>
+                    <dt className="text-xs text-muted">Total cobrado por ano</dt>
+                    <dd className="font-semibold text-charcoal tabular-nums">
+                      {annualEquivalentCents > 0 ? formatBRL(pricePreview.total / 100) : 'Indisponível'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted">Economia em 12 meses</dt>
+                    <dd className="font-semibold text-charcoal tabular-nums">
+                      {pricePreview.savings > 0
+                        ? <>{formatBRL(pricePreview.savings / 100)}{pricePreview.discount && ` (${pricePreview.discount})`}</>
+                        : '—'}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-4">
               <Field label="Limite de quadras">
                 <Input 
@@ -376,6 +451,9 @@ export function MasterFinanceiro() {
           </div>
         )}
       </Modal>
+
+      {reconciliationTarget && <MasterInvoiceReconciliation key={reconciliationTarget.id} invoice={reconciliationTarget}
+        onClose={() => setReconciliationTarget(null)} onUpdated={() => void loadData()} />}
 
       {/* Manual payment confirm */}
       <ConfirmModal

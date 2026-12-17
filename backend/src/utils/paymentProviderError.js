@@ -4,6 +4,8 @@ const definitions = {
   PIX_INVALID_REQUEST: [400, 'Os dados da cobrança Pix são inválidos.', 'retry_later'],
   PIX_PROVIDER_REJECTED: [422, 'O provedor recusou a emissão do Pix. A arena precisa conferir a configuração de recebimento.', 'correct_configuration'],
   PIX_RECONCILIATION_PENDING: [409, 'A cobrança Pix está em verificação. Consulte o pagamento antes de emitir outra cobrança.', 'check_payment'],
+  PIX_MANUAL_SETTLEMENT_REVIEW: [409, 'Fatura alterada por baixa manual. Confira o pagamento do provedor antes de regularizar.', 'contact_support'],
+  PIX_INVOICE_REFERENCE_MISMATCH: [409, 'Fatura alterada ou referência do Pix divergente. Confira a cobrança antes de continuar.', 'check_payment'],
   PIX_LEGACY_REVIEW_REQUIRED: [409, 'Não foi possível identificar com segurança a cobrança antiga desta fatura. O responsável financeiro precisa conferir o histórico no Mercado Pago antes de liberar outro Pix.', 'contact_support'],
   PIX_PROVIDER_UNAVAILABLE: [503, 'O serviço de pagamentos está temporariamente indisponível. Consulte a tentativa antes de tentar novamente.', 'check_payment'],
   PIX_PROVIDER_TIMEOUT: [504, 'O provedor não respondeu a tempo. A cobrança pode ter sido criada; consulte o pagamento.', 'check_payment'],

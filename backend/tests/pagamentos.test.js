@@ -53,6 +53,92 @@ describe('Testes de Integração Financeira — Regras de Caixa, Descontos e Est
     expect(res.body).toHaveProperty('status_pagamento', 'Parcial');
   });
 
+  it('RT-05 quita a reserva com pagamento e desconto e expõe os dois valores', async () => {
+    const session = await fixture.login(app, 1);
+    const data = { reserva_id: 100, valor: 90, desconto: 10, metodo: 'Dinheiro' };
+    const response = await auth(request(app).post('/api/pagamentos'), session).send(data);
+    expect(response.status).toBe(201);
+    expect(response.body).toMatchObject({ saldo_devedor: 0, status_pagamento: 'Pago', desconto_centavos: 1000 });
+    expect(await db.allAsync('SELECT valor, desconto_centavos FROM Pagamentos WHERE reserva_id=100'))
+      .toEqual([{ valor: 9000, desconto_centavos: 1000 }]);
+    const cash = await auth(request(app).get('/api/pagamentos/reservas'), session).query({ status: 'Pago', data: '2026-12-15' });
+    expect(cash.status).toBe(200);
+    expect(cash.body).toEqual([expect.objectContaining({ id: 100, valor_total: 9000, desconto_centavos: 1000, total_pago: 9000, saldo_devedor: 0 })]);
+    const report = await auth(request(app).get('/api/relatorios/faturamento'), session).query({ data_inicio: '2026-12-15', data_fim: '2026-12-15' });
+    expect(report.status).toBe(200);
+    expect(report.body.reservas).toEqual([expect.objectContaining({ id: 100, valor_total: 90, desconto: 10, total_pago: 90, status_pagamento: 'Pago' })]);
+  });
+
+  it('RT-05 repete uma baixa parcial concorrente sem duplicar pagamento ou desconto', async () => {
+    const session = await fixture.login(app, 1);
+    const submit = data => auth(request(app).post('/api/pagamentos'), session)
+      .set('Idempotency-Key', 'fixture-desconto-concorrente').send({ reserva_id: 100, valor: 40, desconto: 10, metodo: 'Dinheiro', ...data });
+    const [first, retry] = await Promise.all([submit({}), submit({})]);
+    expect(first.status).toBe(201);
+    expect(retry.status).toBe(201);
+    expect(retry.body.pagamento_id).toBe(first.body.pagamento_id);
+    expect(retry.body.saldo_devedor).toBe(5000);
+    expect((await submit({ valor: 30 })).status).toBe(409);
+    expect(await db.getAsync('SELECT valor_total FROM Reservas WHERE id=100')).toEqual({ valor_total: 9000 });
+    expect(await db.allAsync('SELECT valor, desconto_centavos FROM Pagamentos WHERE reserva_id=100'))
+      .toEqual([{ valor: 4000, desconto_centavos: 1000 }]);
+  });
+
+  it.each([
+    { caso: 'sem desconto', total: 10000, anterior: 0, valor: 25.5, desconto: 0, saldo: 7450, actor: 1 },
+    { caso: 'quitação com centavos', total: 12999, anterior: 0, valor: 99.49, desconto: 30.50, saldo: 0, actor: 1 },
+    { caso: 'saldo de um centavo', total: 3, anterior: 0, valor: 0.01, desconto: 0.01, saldo: 1, actor: 1 },
+    { caso: 'reserva com baixa anterior', total: 10000, anterior: 3575, valor: 54, desconto: 10.25, saldo: 0, actor: 1 },
+    { caso: 'desconto no limite de 30% do gerente', total: 10000, anterior: 0, valor: 70, desconto: 30, saldo: 0, actor: 6 },
+    { caso: 'desconto do gerente em reserva com total fracionado', total: 10001, anterior: 0, valor: 70.01, desconto: 30, saldo: 0, actor: 6 },
+  ])('RT-05 calcula o saldo sem arredondar centavos para $caso', async ({ total, anterior, valor, desconto, saldo, actor }) => {
+    await db.runAsync('UPDATE Reservas SET valor_total=? WHERE id=100', [total]);
+    if (anterior) {
+      await db.runAsync("INSERT INTO Pagamentos(reserva_id,valor,metodo) VALUES (100,?,'Dinheiro')", [anterior]);
+      await db.runAsync("UPDATE Reservas SET status_pagamento='Parcial' WHERE id=100");
+    }
+    const session = await fixture.login(app, actor);
+    const result = await auth(request(app).post('/api/pagamentos'), session)
+      .send({ reserva_id: 100, valor, desconto, metodo: 'Dinheiro' });
+    const discountCents = Math.round(desconto * 100);
+    const status = saldo ? 'Parcial' : 'Pago';
+    expect(result.status).toBe(201);
+    expect(result.body).toMatchObject({ saldo_devedor: saldo, status_pagamento: status, desconto_centavos: discountCents });
+    expect(await db.getAsync('SELECT valor_total, status_pagamento FROM Reservas WHERE id=100'))
+      .toEqual({ valor_total: total - discountCents, status_pagamento: status });
+    expect(await db.getAsync('SELECT SUM(valor) AS pago, SUM(desconto_centavos) AS desconto FROM Pagamentos WHERE reserva_id=100'))
+      .toEqual({ pago: anterior + Math.round(valor * 100), desconto: discountCents });
+  });
+
+  it.each([
+    { caso: 'desconto negativo', actor: 1, valor: 40, desconto: -10, status: 400 },
+    { caso: 'desconto com terceira casa decimal', actor: 1, valor: 40, desconto: 10.005, status: 400 },
+    { caso: 'pagamento com terceira casa decimal', actor: 1, valor: 40.005, desconto: 10, status: 400 },
+    { caso: 'pagamento zerado', actor: 1, valor: 0, desconto: 10, status: 400 },
+    { caso: 'pagamento acima do saldo líquido', actor: 1, valor: 95, desconto: 10, status: 400 },
+    { caso: 'desconto acima do saldo', actor: 1, valor: 10, desconto: 110, status: 400 },
+    { caso: 'limite do gerente excedido', actor: 6, valor: 60, desconto: 35, status: 403 },
+    { caso: 'limite do gerente excedido em um centavo', actor: 6, valor: 69.99, desconto: 30.01, status: 403 },
+    { caso: 'recepção sem permissão de desconto', actor: 7, valor: 90, desconto: 10, status: 403 },
+  ])('RT-05 rejeita $caso sem alterar a reserva ou o Caixa', async ({ actor, valor, desconto, status }) => {
+    const session = await fixture.login(app, actor);
+    const result = await auth(request(app).post('/api/pagamentos'), session).send({ reserva_id: 100, metodo: 'Dinheiro', valor, desconto });
+    expect(result.status).toBe(status);
+    expect(await db.getAsync('SELECT valor_total FROM Reservas WHERE id=100')).toEqual({ valor_total: 10000 });
+    expect(await db.allAsync('SELECT id FROM Pagamentos WHERE reserva_id=100')).toEqual([]);
+  });
+
+  it('RT-05 bloqueia desconto enquanto há cobrança online pendente', async () => {
+    const session = await fixture.login(app, 1);
+    await db.runAsync(`INSERT INTO TransacoesGateway(reserva_id,gateway_ref,valor,status,metodo)
+      VALUES (100,'pix-fixture-pendente',10000,'Pendente','Pix Online')`);
+    const result = await auth(request(app).post('/api/pagamentos'), session)
+      .send({ reserva_id: 100, metodo: 'Dinheiro', valor: 90, desconto: 10 });
+    expect(result.status).toBe(409);
+    expect(await db.getAsync('SELECT valor_total FROM Reservas WHERE id=100')).toEqual({ valor_total: 10000 });
+    expect(await db.allAsync('SELECT id FROM Pagamentos WHERE reserva_id=100')).toEqual([]);
+  });
+
   it('Deve rejeitar desconto negativo ou maior que 100%', async () => {
     const session = await fixture.login(app, 1);
     const resNeg = await auth(request(app).post('/api/pagamentos/desconto'), session)

@@ -30,9 +30,17 @@ import { AdminAuditoria } from './screens/admin/AdminAuditoria';
 import { AdminConfiguracoesQuadras } from './screens/admin/AdminConfiguracoesQuadras';
 import { safeStorage } from './utils/safeStorage';
 import { SessionGuard, RoleRoute } from './components/SessionGuard';
+import { StaffAccount } from './screens/admin/StaffAccount';
+
+const subscriptionRoles = ['Administrador', 'Gerente'];
+
+interface BlockedAdminAccess {
+  message: string;
+  canRegularize: boolean;
+}
 
 interface AdminSessionResult {
-  blockedMsg?: string;
+  blocked?: BlockedAdminAccess;
   maintMsg?: string;
   user?: import('./utils/session').SessionUser;
   error?: string;
@@ -45,7 +53,7 @@ async function fetchAdminSession(): Promise<AdminSessionResult> {
   const data = await res.json();
 
   if (res.status === 403 && data.blocked) {
-    return { blockedMsg: data.error || 'Acesso suspenso. Entre em contato com o suporte.' };
+    return { blocked: { message: data.error || 'Acesso suspenso. Entre em contato com o suporte.', canRegularize: true } };
   }
 
   if (res.status === 503 && data.maintenance) {
@@ -65,6 +73,12 @@ async function fetchAdminSession(): Promise<AdminSessionResult> {
   if (!roles.includes(user?.perfil)) {
     return { error: 'Acesso não permitido para este perfil' };
   }
+  if (user.arena_encerramento && !user.titular_encerramento) {
+    return { blocked: { message: 'A operação desta arena foi encerrada.', canRegularize: false } };
+  }
+  if (user.arena_status === 0 && !subscriptionRoles.includes(user.perfil)) {
+    return { blocked: { message: 'Peça à administração da arena para regularizar o acesso.', canRegularize: false } };
+  }
 
   return { user };
 }
@@ -72,15 +86,15 @@ async function fetchAdminSession(): Promise<AdminSessionResult> {
 function processAdminSessionResult(
   result: AdminSessionResult,
   handlers: {
-    setBlockedMsg: (msg: string) => void;
+    setBlocked: (blocked: BlockedAdminAccess) => void;
     setMaintMsg: (msg: string) => void;
     setIsAuth: (auth: boolean) => void;
     setChecking: (chk: boolean) => void;
     navigate: (url: string, opt?: { replace?: boolean }) => void;
   }
 ) {
-  if (result.blockedMsg) {
-    handlers.setBlockedMsg(result.blockedMsg);
+  if (result.blocked) {
+    handlers.setBlocked(result.blocked);
     handlers.setChecking(false);
     return;
   }
@@ -106,7 +120,7 @@ function processAdminSessionResult(
 function AdminGuard({ children }: Readonly<{ children: React.ReactNode }>) {
   const [isAuth, setIsAuth] = useState(false);
   const [checking, setChecking] = useState(true);
-  const [blockedMsg, setBlockedMsg] = useState<string | null>(null);
+  const [blocked, setBlocked] = useState<BlockedAdminAccess | null>(null);
   const [maintMsg, setMaintMsg] = useState<string | null>(null);
   const navigate = useNavigate();
 
@@ -119,7 +133,7 @@ function AdminGuard({ children }: Readonly<{ children: React.ReactNode }>) {
         const result = await fetchAdminSession();
         if (active) {
           processAdminSessionResult(result, {
-            setBlockedMsg,
+            setBlocked,
             setMaintMsg,
             setIsAuth,
             setChecking,
@@ -137,14 +151,20 @@ function AdminGuard({ children }: Readonly<{ children: React.ReactNode }>) {
     };
 
     const expired = () => { setIsAuth(false); navigate('/login', { replace: true }); };
+    const accountRemoved = (event: StorageEvent) => { if (event.key === 'cm:account-removed') expired(); };
     window.addEventListener('cm:session-expired', expired);
+    window.addEventListener('storage', accountRemoved);
     verifySession();
-    return () => { active = false; window.removeEventListener('cm:session-expired', expired); };
+    return () => {
+      active = false;
+      window.removeEventListener('cm:session-expired', expired);
+      window.removeEventListener('storage', accountRemoved);
+    };
   }, [navigate]);
 
   if (checking) return <div className="flex min-h-screen items-center justify-center bg-cream text-charcoal">Verificando...</div>;
 
-  if (blockedMsg) {
+  if (blocked) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#1a1c23] p-4 text-center text-white">
         <div className="max-w-md rounded-2xl bg-[#242731] p-8 shadow-2xl border border-red-500/30">
@@ -152,21 +172,21 @@ function AdminGuard({ children }: Readonly<{ children: React.ReactNode }>) {
             🔒
           </div>
           <h2 className="mb-2 text-2xl font-bold text-white">Acesso Suspenso</h2>
-          <p className="mb-6 text-sm text-gray-400">{blockedMsg}</p>
+          <p className="mb-6 text-sm text-gray-400">{blocked.message}</p>
           <div className="rounded-lg bg-[#1a1c23] p-4 text-xs text-gray-300 mb-6">
             Sua conta de arena foi temporariamente desativada pelo administrador da plataforma SaaS.
           </div>
           <div className="flex flex-col gap-2">
-            <button
+            {blocked.canRegularize && <button
               onClick={() => {
-                setBlockedMsg(null);
+                setBlocked(null);
                 setIsAuth(true);
                 navigate('/admin/assinatura');
               }}
               className="w-full rounded-lg bg-emerald-600 py-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 flex items-center justify-center gap-2"
             >
               ⚡ Regularizar & Pagar Mensalidade (Pix)
-            </button>
+            </button>}
             <button
               onClick={() => {
                 localStorage.removeItem('courtmanager_user');
@@ -214,6 +234,7 @@ function App() {
       {/* Rotas Públicas Mockadas (Fase 2) */}
       <Route path="/" element={<LandingPage />} />
       <Route path="/login" element={<TenantLogin />} />
+      <Route path="/minha-conta" element={<StaffAccount />} />
       <Route path="/cadastro" element={<Checkout />} />
       <Route path="/master-login" element={<MasterLogin />} />
       <Route path="/esqueci-senha" element={<ForgotPassword />} />
@@ -234,7 +255,7 @@ function App() {
         <Route path="clientes" element={<AdminClientes />} />
         <Route path="pagamentos" element={<AdminPagamentos />} />
         <Route path="relatorios" element={<RoleRoute allowedRoles={['Administrador', 'Gerente']}><AdminRelatorios /></RoleRoute>} />
-        <Route path="assinatura" element={<RoleRoute allowedRoles={['Administrador', 'Gerente']}><AdminAssinatura /></RoleRoute>} />
+        <Route path="assinatura" element={<RoleRoute allowedRoles={subscriptionRoles}><AdminAssinatura /></RoleRoute>} />
         <Route path="plano" element={<Navigate to="/admin/assinatura" replace />} />
         <Route path="configuracoes" element={<RoleRoute allowedRoles={['Administrador', 'Gerente']}><AdminConfiguracoesQuadras /></RoleRoute>} />
         <Route path="auditoria" element={<RoleRoute allowedRoles={['Administrador']}><AdminAuditoria /></RoleRoute>} />

@@ -1,0 +1,39 @@
+@page subscription-receipt {
+  size: A4;
+  margin: 15mm;
+}
+
+@media print {
+  body:has(> .subscription-receipt-layer) {
+    background: #fff;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  body:has(> .subscription-receipt-layer) > :not(.subscription-receipt-layer),
+  .subscription-receipt-layer .subscription-receipt-controls {
+    display: none !important;
+  }
+
+  body > .subscription-receipt-layer {
+    page: subscription-receipt;
+    position: static;
+    display: block;
+    overflow: visible;
+    padding: 0;
+    background: #fff;
+    backdrop-filter: none;
+    animation: none;
+  }
+
+  .subscription-receipt-layer .subscription-receipt {
+    max-width: 150mm;
+    margin: 0 auto;
+    padding: 0;
+    outline: none;
+    border-radius: 0;
+    box-shadow: none;
+    animation: none;
+    overflow-wrap: anywhere;
+  }
+}

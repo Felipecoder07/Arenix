@@ -33,6 +33,31 @@ it('does not offer an expired QR for copying', async () => {
   expect(screen.queryByText('Copiar Pix')).toBeNull();
 });
 
+it('removes a recovered QR when the next consultation requires review', async () => {
+  mount();
+  api.mockResolvedValueOnce(result({ pix: { copia_cola: 'code', qr_code: 'data:image/png;base64,AA==' } }));
+  fireEvent.click(screen.getByText('Consultar pagamento'));
+  await screen.findByAltText('QR Code Pix recuperado');
+
+  api.mockResolvedValueOnce(result({ payment_pending_review: true, pix: null }));
+  fireEvent.click(screen.getByText('Consultar pagamento'));
+  await screen.findByText(/A cobrança continua em verificação/);
+  expect(screen.queryByAltText('QR Code Pix recuperado')).toBeNull();
+  expect(screen.queryByText('Copiar Pix')).toBeNull();
+});
+
+it('removes a recovered QR after the reservation is cancelled', async () => {
+  mount();
+  api.mockResolvedValueOnce(result({ copia_cola: 'code' }));
+  fireEvent.click(screen.getByText('Consultar pagamento'));
+  await screen.findByText('Copiar Pix');
+
+  api.mockResolvedValueOnce({ status: 400, ok: false, json: async () => ({ error: 'Reserva cancelada.' }) });
+  fireEvent.click(screen.getByText('Consultar pagamento'));
+  await screen.findByText('Reserva cancelada.');
+  expect(screen.queryByText('Copiar Pix')).toBeNull();
+});
+
 it('blocks concurrent queries and handles definitive refusal', async () => {
   let complete!: (value: unknown) => void;
   api.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));

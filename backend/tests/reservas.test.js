@@ -2,6 +2,14 @@ const request = require('supertest');
 const fixture = require('./helpers/securityFixture.cjs');
 const { db, auth } = fixture;
 const app = require('../src/app');
+const { getTodayString } = require('../src/utils/dateUtils');
+const { adicionarDias } = require('../src/services/saasCalendarService');
+
+const today = getTodayString('America/Sao_Paulo');
+const tomorrow = adicionarDias(today, 1);
+const inTwoDays = adicionarDias(today, 2);
+const inThreeDays = adicionarDias(today, 3);
+const yesterday = adicionarDias(today, -1);
 
 beforeAll(fixture.initialize);
 beforeEach(async () => {
@@ -29,7 +37,7 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
       .send({
         cliente_id: 1,
         quadra_id: 1,
-        data_reserva: '2026-12-14', // data futura válida
+        data_reserva: tomorrow, // data futura válida
         hora_inicio: '19:00',
         hora_fim: '20:30'
       });
@@ -42,13 +50,13 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
 
   it('Deve impedir a criação de reserva (409) se houver sobreposição exata de horários', async () => {
     const session = await login();
-    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:'2026-12-14',hora_inicio:'19:00',hora_fim:'20:30'});
+    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:tomorrow,hora_inicio:'19:00',hora_fim:'20:30'});
     
     const res = await auth(request(app).post('/api/reservas'), session)
       .send({
         cliente_id: 1,
         quadra_id: 1,
-        data_reserva: '2026-12-14',
+        data_reserva: tomorrow,
         hora_inicio: '19:00',
         hora_fim: '20:30'
       });
@@ -58,13 +66,13 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
 
   it('Deve impedir a criação de reserva (409) se houver sobreposição parcial (dentro do intervalo)', async () => {
     const session = await login();
-    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:'2026-12-14',hora_inicio:'19:00',hora_fim:'20:30'});
+    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:tomorrow,hora_inicio:'19:00',hora_fim:'20:30'});
 
     const res = await auth(request(app).post('/api/reservas'), session)
       .send({
         cliente_id: 1,
         quadra_id: 1,
-        data_reserva: '2026-12-14',
+        data_reserva: tomorrow,
         hora_inicio: '19:30',
         hora_fim: '20:00'
       });
@@ -75,13 +83,13 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
 
   it('Deve criar a reserva com sucesso se o horário iniciar exatamente quando a outra termina (boundary check)', async () => {
     const session = await login();
-    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:'2026-12-14',hora_inicio:'19:00',hora_fim:'20:30'});
+    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:tomorrow,hora_inicio:'19:00',hora_fim:'20:30'});
 
     const res = await auth(request(app).post('/api/reservas'), session)
       .send({
         cliente_id: 1,
         quadra_id: 1,
-        data_reserva: '2026-12-14',
+        data_reserva: tomorrow,
         hora_inicio: '20:30',
         hora_fim: '21:30'
       });
@@ -92,13 +100,13 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
 
   it('Deve criar a reserva com sucesso se for no mesmo horário, mas em outra quadra', async () => {
     const session = await login();
-    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:'2026-12-14',hora_inicio:'19:00',hora_fim:'20:30'});
+    await auth(request(app).post('/api/reservas'), session).send({cliente_id:1,quadra_id:1,data_reserva:tomorrow,hora_inicio:'19:00',hora_fim:'20:30'});
 
     const res = await auth(request(app).post('/api/reservas'), session)
       .send({
         cliente_id: 1,
         quadra_id: 2, // Quadra 2 está livre nesse horário
-        data_reserva: '2026-12-14',
+        data_reserva: tomorrow,
         hora_inicio: '19:00',
         hora_fim: '20:30'
       });
@@ -115,7 +123,7 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
       .send({
         cliente_id: 1,
         quadra_id: 1,
-        data_reserva: '2026-12-14',
+        data_reserva: tomorrow,
         hora_inicio: '07:00', // funcionamento inicia as 08:00
         hora_fim: '08:30'
       });
@@ -130,7 +138,7 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
       .send({
         cliente_id: 1,
         quadra_id: 1,
-        data_reserva: '2025-01-01', // data passada
+        data_reserva: yesterday, // data passada
         hora_inicio: '10:00',
         hora_fim: '11:00'
       });
@@ -145,7 +153,7 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
       .send({
         cliente_id: 1,
         quadra_id: 1,
-        data_reserva: '2026-12-15',
+        data_reserva: inTwoDays,
         hora_inicio: '10:00',
         hora_fim: '11:00'
       });
@@ -168,7 +176,7 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
       .send({
         cliente_id: 1,
         quadra_id: 2,
-        data_reserva: '2026-12-16',
+        data_reserva: inThreeDays,
         hora_inicio: '14:00',
         hora_fim: '15:00',
         valor_total: 120,
@@ -196,7 +204,7 @@ describe('Testes de Integração de Reservas e Validação de Conflito de Horár
       .send({
         cliente_id: 1,
         quadra_id: 2,
-        data_reserva: '2026-12-16',
+        data_reserva: inThreeDays,
         hora_inicio: '15:00',
         hora_fim: '16:00',
         valor_total: 0,

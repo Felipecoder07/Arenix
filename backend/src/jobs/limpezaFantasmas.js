@@ -1,6 +1,6 @@
 const logger = require('../utils/safeLogger').forModule('limpezaFantasmas');
 const db = require('../config/database');
-const logAuditEvent = require('../utils/auditLogger');
+const { logArenaAuditEvent } = require('../utils/auditLogger');
 
 /**
  * Job de Limpeza Automática de Cadastros Fantasma
@@ -24,11 +24,12 @@ async function executarLimpezaFantasmas() {
     // 2. Buscar arenas elegíveis para limpeza com as 3 condições AND de proteção
     return await db.transaction(async () => {
       const fantasmas = await db.allAsync(`
-        SELECT a.id, a.nome, a.email, a.criado_em
+        SELECT a.id, a.nome
         FROM Arenas a
         WHERE
           a.status = 0
           AND a.motivo_bloqueio = 'cadastro'
+          AND NOT EXISTS (SELECT 1 FROM ArenaClosures c WHERE c.tenant_id=a.id)
           AND a.trial_expira_em IS NULL
           AND NOT EXISTS (SELECT 1 FROM Usuarios u WHERE u.tenant_id = a.id AND COALESCE(u.activation_pending, 0) = 0)
           AND NOT EXISTS (SELECT 1 FROM Quadras q WHERE q.tenant_id = a.id)
@@ -70,11 +71,10 @@ async function executarLimpezaFantasmas() {
         await db.runAsync('DELETE FROM SessoesAtivas WHERE tenant_id = ?', [arenaId]);
 
         // 3d. Log de auditoria com detalhes completos
-        logAuditEvent(
-          0, // 0 = ação do sistema/cron
+        await logArenaAuditEvent(
+          arenaId, null,
           'SaaS: Limpeza de Cadastro Fantasma',
-          `Arena '${arena.nome}' (ID: ${arenaId}, E-mail: ${arena.email || 'sem e-mail'}) removida automaticamente por abandono de cadastro após ${diasAbandono} dias sem pagamento. Criada em: ${arena.criado_em}.`,
-          '127.0.0.1'
+          `Arena removida automaticamente por abandono do cadastro após ${diasAbandono} dias sem pagamento.`
         );
 
         logger.log(`[Job Fantasmas] Arena '${arena.nome}' (ID: ${arenaId}) removida. E-mail liberado.`);
