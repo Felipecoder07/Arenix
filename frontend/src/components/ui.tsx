@@ -96,26 +96,22 @@ interface ConfirmModalProps {
   requirePassword?: boolean;
 }
 
-export function ConfirmModal({
-  open, onClose, onConfirm, title, message, confirmLabel = 'Confirmar', destructive, requirePassword,
-}: Readonly<ConfirmModalProps>) {
+export function ConfirmModal({ open, ...props }: Readonly<ConfirmModalProps>) {
+  return open ? <OpenConfirmModal {...props} /> : null;
+}
+
+function OpenConfirmModal({
+  onClose, onConfirm, title, message, confirmLabel = 'Confirmar', destructive, requirePassword,
+}: Readonly<Omit<ConfirmModalProps, 'open'>>) {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Reset local state when the modal opens/closes
-  useEffect(() => {
-    if (open) {
-      setPassword('');
-      setShowPassword(false);
-    }
-  }, [open]);
-
   return (
-    <Modal open={open} onClose={onClose} title={title} size="sm"
+    <Modal open onClose={onClose} title={title} size="sm"
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>Cancelar</Button>
-          <Button variant={destructive ? 'danger' : 'primary'} onClick={() => onConfirm(password)}>{confirmLabel}</Button>
+          <Button variant={destructive ? 'danger' : 'primary'} disabled={requirePassword && !password} onClick={() => onConfirm(password)}>{confirmLabel}</Button>
         </>
       }
     >

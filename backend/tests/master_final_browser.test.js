@@ -90,13 +90,10 @@ describe('rodada complementar', () => {
       ]);
       expect(saved.ok()).toBe(true);
       expect(await db.getAsync('SELECT valor FROM ConfiguracoesSaaS WHERE chave = ?', [key])).toEqual({ valor: '21' });
-      const [loaded] = await Promise.all([
-        page.waitForResponse(response => response.url() === origin + '/api/saas/configuracoes'
-          && response.request().method() === 'GET'),
-        page.reload(),
-      ]);
-      expect((await loaded.json()).dias_trial).toBe('21');
-      expect(await duration.inputValue()).toBe('21');
+      const save = page.getByRole('button', { name: 'Salvar Alterações', exact: true });
+      await expect.poll(() => save.isEnabled()).toBe(true);
+      await page.reload();
+      await expect.poll(() => duration.inputValue()).toBe('21');
     } finally {
       if (original) {
         await db.runAsync('UPDATE ConfiguracoesSaaS SET valor = ? WHERE chave = ?', [original.valor, key]);
@@ -115,13 +112,16 @@ describe('rodada de gestão', () => {
     for (const [label, status, reason] of [['Bloquear', 0, 'manual'], ['Desbloquear', 1, null]]) {
       await arena.getByRole('button', { name: label, exact: true }).click();
       const confirmation = page.getByRole('dialog');
+      const confirm = confirmation.getByRole('button', { name: label, exact: true });
+      expect(await confirm.isDisabled()).toBe(true);
       await confirmation.locator('input[type="password"]').fill(fixture.PASSWORD);
       const [updated] = await Promise.all([
         page.waitForResponse(response => response.url() === origin + '/api/saas/arenas/1/status'
           && response.request().method() === 'PATCH'),
-        confirmation.getByRole('button', { name: label, exact: true }).click(),
+        confirm.click(),
       ]);
-      expect(updated.ok()).toBe(true);
+      const updateError = updated.ok() ? '' : await updated.text();
+      expect(updated.ok(), `${label}: HTTP ${updated.status()} ${updateError}`).toBe(true);
       await confirmation.waitFor({ state: 'hidden' });
       expect(await db.getAsync('SELECT status, motivo_bloqueio FROM Arenas WHERE id = 1'))
         .toEqual({ status, motivo_bloqueio: reason });
@@ -977,7 +977,9 @@ async function fillCheckout(visitor, arena) {
   await visitor.getByPlaceholder('seu@email.com').fill(arena.email);
   await visitor.getByPlaceholder('(11) 99999-9999').fill('11987654321');
   await visitor.getByPlaceholder('Mínimo 8 caracteres').fill(arena.password);
-  await visitor.getByRole('radio', { name: 'Basic mensal', exact: true }).check();
+  const offer = visitor.getByRole('radio', { name: 'Basic mensal', exact: true });
+  if (!await offer.isChecked()) await offer.click();
+  await expect.poll(() => offer.isChecked()).toBe(true);
 }
 
 const postResponse = (response, apiPath) =>
