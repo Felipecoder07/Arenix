@@ -77,7 +77,9 @@ export function AdminRelatorios() {
   const [applied, setApplied] = useState({ inicio: dataInicio, fim: dataFim, quadra: '', tab: relAtivo });
   const [exporting, setExporting] = useState(false);
   const [loading, setLoading] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [reportFailure, setReportFailure] = useState<{
+    message: string; tab: string; page: number; filters: ReportFilters;
+  } | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
 
@@ -89,45 +91,43 @@ export function AdminRelatorios() {
 
   // Load Quadras
   useEffect(() => {
+    const request = new AbortController();
     const fetchQuadras = async () => {
       try {
-        const res = await fetch('/api/quadras', {
-          headers: {}
-        });
+        const res = await fetch('/api/quadras', { signal: request.signal });
         if (res.ok) {
           const data = await res.json();
-          setQuadras(data);
+          if (!request.signal.aborted && Array.isArray(data)) setQuadras(data);
         }
       } catch (e) {
-        console.warn('Erro ao carregar quadras:', e);
+        if (!request.signal.aborted) console.warn('Erro ao carregar quadras:', e);
       }
     };
-    fetchQuadras();
+    void fetchQuadras();
+    return () => request.abort();
   }, []);
 
   // Pré-carrega a página 1 das outras abas em segundo plano (uma por vez) para a troca ser instantânea.
-  const prefetchOutrasAbas = (currentTab: string, filters: ReportFilters) => {
+  const prefetchOutrasAbas = async (currentTab: string, filters: ReportFilters) => {
     prefetchRef.current?.abort();
     const controller = new AbortController();
     prefetchRef.current = controller;
-    (async () => {
-      for (const { id } of REPORT_TABS) {
+    for (const { id } of REPORT_TABS) {
+      if (controller.signal.aborted) return;
+      if (id === currentTab) continue;
+      const key = reportCacheKey(id, 1, filters);
+      if (getCached(key)) continue;
+      const params = new URLSearchParams({ data_inicio: filters.inicio, data_fim: filters.fim, pagina: '1', limite: '50' });
+      if (filters.quadra) params.set('quadra_id', filters.quadra);
+      try {
+        const res = await fetch(`/api/relatorios/${id}?${params}`, { headers: {}, signal: controller.signal });
+        if (!res.ok) continue;
+        const data = await res.json();
+        if (!controller.signal.aborted) cacheRef.current.set(key, { data, at: Date.now() });
+      } catch {
         if (controller.signal.aborted) return;
-        if (id === currentTab) continue;
-        const key = reportCacheKey(id, 1, filters);
-        if (getCached(key)) continue;
-        const params = new URLSearchParams({ data_inicio: filters.inicio, data_fim: filters.fim, pagina: '1', limite: '50' });
-        if (filters.quadra) params.set('quadra_id', filters.quadra);
-        try {
-          const res = await fetch(`/api/relatorios/${id}?${params}`, { headers: {}, signal: controller.signal });
-          if (!res.ok) continue;
-          const data = await res.json();
-          if (!controller.signal.aborted) cacheRef.current.set(key, { data, at: Date.now() });
-        } catch {
-          if (controller.signal.aborted) return;
-        }
       }
-    })();
+    }
   };
 
   // Handle Generate Report
@@ -149,7 +149,7 @@ export function AdminRelatorios() {
     const cached = force ? null : getCached(key);
     if (cached) {
       requestRef.current?.abort();
-      setErrorMsg(null);
+      setReportFailure(null);
       setDadosAtuais(cached);
       setApplied({ ...filters, tab: currentTab });
       setLoading(false);
@@ -160,7 +160,7 @@ export function AdminRelatorios() {
     const request = new AbortController();
     requestRef.current = request;
     setLoading(true);
-    setErrorMsg(null);
+    setReportFailure(null);
     setDadosAtuais(null);
 
     const params = new URLSearchParams({ data_inicio: filters.inicio, data_fim: filters.fim });
@@ -172,32 +172,44 @@ export function AdminRelatorios() {
       const res = await fetch(`/api/relatorios/${currentTab}?${params}`, {
         headers: {}, signal: request.signal,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erro ao gerar relatório');
+      if (!res.ok) {
+        const failure = await res.json().catch(() => null);
+        throw new Error(typeof failure?.error === 'string' ? failure.error : 'Não foi possível gerar o relatório.');
+      }
+      const data = await res.json().catch(() => null);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('O relatório retornou uma resposta inválida. Tente novamente.');
+      }
 
       if (request.signal.aborted) return;
       cacheRef.current.set(key, { data, at: Date.now() });
       setDadosAtuais(data);
       setApplied({ ...filters, tab: currentTab });
-      if (targetPage === 1) prefetchOutrasAbas(currentTab, filters);
+      if (targetPage === 1) {
+        prefetchOutrasAbas(currentTab, filters).catch(error => {
+          console.warn('Falha ao pré-carregar relatórios:', error);
+        });
+      }
     } catch (e) {
-      if (!request.signal.aborted) setErrorMsg(errorMessage(e) || 'Erro de conexão.');
+      if (!request.signal.aborted) {
+        setReportFailure({ message: errorMessage(e) || 'Erro de conexão.', tab: currentTab, page: targetPage, filters });
+      }
     } finally {
       if (!request.signal.aborted) setLoading(false);
     }
   } );
 
-  // Trigger report automatically when tab changes if dates are set
-  useEffect(() => {
+  const loadActiveTab = useEventCallback(() => {
     safeStorage.setItem('courtmanager_rel_ativo', relAtivo);
     setCurrentPage(1);
-    gerarRelatorio(relAtivo, 1);
+    void gerarRelatorio(relAtivo, 1, applied);
     document.getElementById(`report-tab-${relAtivo}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [gerarRelatorio, relAtivo]);
+  });
+  useEffect(() => { loadActiveTab(); }, [loadActiveTab, relAtivo]);
 
   const changePage = (page: number) => {
     setCurrentPage(page);
-    gerarRelatorio(relAtivo, page, applied);
+    void gerarRelatorio(relAtivo, page, applied);
   };
 
   // Export CSV
@@ -924,19 +936,22 @@ export function AdminRelatorios() {
   const renderContent = () => {
     if (loading) {
       return (
-        <div className="p-8 text-center text-muted" style={{ minHeight: 320 }}>
+        <div role="status" className="p-8 text-center text-muted" style={{ minHeight: 320 }}>
           <div className="spinner" />
           Carregando dados...
         </div>
       );
     }
 
-    if (errorMsg) {
+    if (reportFailure) {
       return (
         <div className="empty-state" role="alert">
           <div className="icon">⚠️</div>
-          <p>{errorMsg}</p>
-          <button className="report-generate" style={{ marginTop: 16 }} onClick={() => gerarRelatorio(relAtivo, 1)}>Tentar novamente</button>
+          <p>{reportFailure.message}</p>
+          <button type="button" className="report-generate" style={{ marginTop: 16 }}
+            onClick={() => { void gerarRelatorio(reportFailure.tab, reportFailure.page, reportFailure.filters); }}>
+            Tentar novamente
+          </button>
         </div>
       );
     }
@@ -979,9 +994,9 @@ export function AdminRelatorios() {
     requestRef.current?.abort();
     // Com cache, a nova aba já renderiza com dados no mesmo frame; sem cache, mostra o carregamento
     // direto (evita piscar o estado vazio antes do efeito disparar a requisição).
-    const cached = getCached(reportCacheKey(tab, 1, { inicio: dataInicio, fim: dataFim, quadra: String(filterQuadraId) }));
+    const cached = getCached(reportCacheKey(tab, 1, applied));
     setDadosAtuais(cached);
-    setErrorMsg(null);
+    setReportFailure(null);
     setLoading(!cached);
     setRelAtivo(tab);
     const url = new URL(window.location.href);
@@ -1018,7 +1033,7 @@ export function AdminRelatorios() {
         ><Icon size={15} aria-hidden="true" />{label}</button>)}
       </div>
 
-      <form className="report-filters" onSubmit={event => { event.preventDefault(); setCurrentPage(1); gerarRelatorio(relAtivo, 1, undefined, true); }}>
+      <form className="report-filters" onSubmit={event => { event.preventDefault(); setCurrentPage(1); void gerarRelatorio(relAtivo, 1, undefined, true); }}>
         <label htmlFor="rel-inicio">De<DatePicker required  id="rel-inicio" value={dataInicio} onValueChange={value => setDataInicio(value)} /></label>
         <label htmlFor="rel-fim">Até<DatePicker required  id="rel-fim" value={dataFim} min={dataInicio} onValueChange={value => setDataFim(value)} /></label>
         <label htmlFor="rel-quadra">Quadra<select id="rel-quadra" value={filterQuadraId} onChange={e => setFilterQuadraId(e.target.value)}>

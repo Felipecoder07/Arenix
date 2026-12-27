@@ -60,54 +60,23 @@ const criarUsuario = async (req, res) => {
       }
     }
 
-    const {secret,frontendUrl}=require('../utils/security');
-    const senha_hash=await bcrypt.hash(secret(),12);
-    const result=await managedWrite(req.user, null, perfil, () => db.runAsync('INSERT INTO Usuarios(tenant_id,nome,email,senha_hash,perfil,activation_pending) VALUES(?,?,?,?,?,1)',[tenant_id,nome,email.trim().toLowerCase(),senha_hash,perfil]));
-    const token=await require('../services/recoveryService').createChallenge(result.lastID,'activation');
-    const activationLink=frontendUrl()+'/redefinir-senha?token='+token;
-    logAuditEvent(admin_id,'Convite de usuario','Usuario ID: '+result.lastID,ip);
+    const { secret } = require('../utils/security');
+    const { prepararParaUsuario, enviarComEsperaLimitada } = require('../services/arenaInvitationService');
+    const senhaHash = await bcrypt.hash(secret(), 12);
+    const { id, tentativa } = await managedWrite(req.user, null, perfil, async () => {
+      const user = await db.runAsync('INSERT INTO Usuarios(tenant_id,nome,email,senha_hash,perfil,activation_pending) VALUES(?,?,?,?,?,1)',
+        [tenant_id, nome, email.trim().toLowerCase(), senhaHash, perfil]);
+      return { id: user.lastID, tentativa: await prepararParaUsuario(user.lastID) };
+    });
+    logAuditEvent(admin_id, 'Convite de usuario', 'Usuario ID: ' + id, ip);
 
-    // Dispara o e-mail de boas-vindas do funcionário em background
-    (async () => {
-      try {
-        const arenaObj = await db.getAsync('SELECT nome FROM Arenas WHERE id = ?', [req.user.tenant_id]);
-        const arenaName = arenaObj ? arenaObj.nome : 'Sua Arena';
-
-        const escapeHtml = (unsafe) => {
-            return (unsafe || '').toString()
-                 .replace(/&/g, "&amp;")
-                 .replace(/</g, "&lt;")
-                 .replace(/>/g, "&gt;")
-                 .replace(/"/g, "&quot;")
-                 .replace(/'/g, "&#039;");
-        };
-
-        const { sendEmail } = require('../services/emailService');
-        const subject = `Sua conta foi criada no Arenix - Ative seu Acesso 🎾`;
-        const html = `
-          <div style="font-family: Arial, sans-serif; padding: 20px; color: #333; line-height: 1.6;">
-            <h2 style="color: #2F855A; border-bottom: 2px solid #E2E8F0; padding-bottom: 10px;">Boas-vindas à Equipe! 🎉</h2>
-            <p>Olá, <strong>${escapeHtml(nome)}</strong>!</p>
-            <p>Sua conta de colaborador na arena <strong>${escapeHtml(arenaName)}</strong> foi criada com sucesso no sistema <strong>Arenix CourtManager</strong>.</p>
-            <p>Seu perfil de acesso configurado é: <strong>${escapeHtml(perfil)}</strong>.</p>
-            <p>Para ativar sua conta e cadastrar a sua senha de acesso, clique no botão abaixo:</p>
-            <div style="margin: 30px 0;">
-              <a href="${activationLink}" style="background-color: #2F855A; color: #FFF; padding: 12px 24px; text-decoration: none; border-radius: 5px; font-weight: bold; display: inline-block;">Ativar Minha Conta</a>
-            </div>
-            <p style="font-size: 0.9em; color: #718096;">Ou copie o link a seguir no seu navegador:</p>
-            <p style="font-size: 0.85em; color: #2F855A; word-break: break-all;"><a href="${activationLink}">${activationLink}</a></p>
-            <p style="font-size: 0.9em; color: #E53E3E; font-weight: bold;">Este link de ativação é válido por 1 hora.</p>
-            <hr style="border: 0; border-top: 1px solid #E2E8F0; margin: 20px 0;" />
-            <p style="font-size: 0.8em; color: #A0AEC0;">Esta é uma mensagem automática enviada por Arenix CourtManager.</p>
-          </div>
-        `;
-        await sendEmail(email, subject, html);
-      } catch (e) {
-        logger.error('[SMTP] Erro ao disparar e-mail de boas-vindas do funcionário:', e.message);
-      }
-    })();
-
-    res.status(201).json({ message: 'Usuário criado com sucesso e e-mail de ativação enviado.', id: result.lastID });
+    const inviteStatus = await enviarComEsperaLimitada(tentativa);
+    res.status(201).json({
+      message: 'Usuário criado com sucesso.',
+      id,
+      convite_status: inviteStatus,
+      email_enviado: inviteStatus === 'aceito',
+    });
   } catch (error) {
     if (error.status) return res.status(error.status).json({ error: require('../utils/security').publicError(error) });
     logger.error(error);

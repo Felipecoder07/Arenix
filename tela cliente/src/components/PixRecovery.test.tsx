@@ -8,6 +8,40 @@ afterEach(() => { cleanup(); api.mockReset(); });
 const mount = () => render(<PixRecovery recovery={{ url: '/existing-pix', issue: { error: 'Em verificação', reference: 'safe-reference' } }} onClose={() => {}} />);
 const result = (body: unknown) => ({ ok: true, json: async () => body });
 
+it('reports clipboard failure and keeps the same recovered Pix available', async () => {
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Denied'));
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  try {
+    api.mockResolvedValueOnce(result({ copia_cola: 'existing-code' }));
+    mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Consultar pagamento' }));
+    const copy = await screen.findByRole('button', { name: 'Copiar Pix' });
+    fireEvent.click(copy);
+    expect(writeText).toHaveBeenCalledWith('existing-code');
+    fireEvent.click(copy);
+    await screen.findByText('Não foi possível copiar o código.');
+    expect(copy).toBeInTheDocument();
+    expect(api).toHaveBeenCalledTimes(1);
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+  }
+});
+
+it('removes the recovered code after a definitive refusal with an unreadable response', async () => {
+  api.mockResolvedValueOnce(result({ copia_cola: 'existing-code' }));
+  mount();
+  const consult = () => fireEvent.click(screen.getByRole('button', { name: 'Consultar pagamento' }));
+  consult();
+  await screen.findByRole('button', { name: 'Copiar Pix' });
+
+  api.mockResolvedValueOnce({ status: 403, ok: false, json: async () => { throw new SyntaxError('Invalid JSON'); } });
+  consult();
+  await screen.findByText('Não foi possível consultar. Tente consultar novamente.');
+  expect(screen.queryByRole('button', { name: 'Copiar Pix' })).toBeNull();
+});
+
 it('queries the existing payment only after an explicit click and preserves QR during a transient failure', async () => {
   mount();
   expect(api).not.toHaveBeenCalled();

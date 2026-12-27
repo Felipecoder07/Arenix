@@ -10,6 +10,8 @@ cloudflared.exe
 dist/
 build/
 artifacts/homologacao/
+artifacts/sonar-coverage/
+coverage/
 backend/data/
 .local-security/
 *.bgr

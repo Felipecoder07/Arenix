@@ -12,8 +12,9 @@ interface ModalProps {
 }
 
 export function Modal({ open, onClose, title, description, children, footer, size = 'md' }: Readonly<ModalProps>) {
-  const ref = useRef<HTMLDivElement>(null);
+  const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const descriptionId = useId();
   const closeRef = useRef(onClose);
   useEffect(() => { closeRef.current = onClose; }, [onClose]);
 
@@ -22,9 +23,14 @@ export function Modal({ open, onClose, title, description, children, footer, siz
     const previous = document.activeElement;
     const tabStops = () => [...(ref.current?.querySelectorAll<HTMLElement>(
       'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]',
-    ) ?? [])].filter(element => element.getClientRects().length > 0);
+    ) ?? [])].filter(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeRef.current();
+      if (e.defaultPrevented) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeRef.current();
+        return;
+      }
       if (e.key !== 'Tab') return;
       const stops = tabStops();
       const first = stops[0];
@@ -37,7 +43,10 @@ export function Modal({ open, onClose, title, description, children, footer, siz
       }
     };
     const frame = requestAnimationFrame(() => {
-      if (!ref.current?.contains(document.activeElement)) (tabStops()[0] || ref.current)?.focus();
+      if (!ref.current?.contains(document.activeElement)) {
+        const stops = tabStops();
+        (stops.find(element => element.hasAttribute('data-modal-initial-focus')) || stops[0])?.focus();
+      }
     });
     document.addEventListener('keydown', onKey);
     const overflow = document.body.style.overflow;
@@ -55,32 +64,33 @@ export function Modal({ open, onClose, title, description, children, footer, siz
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 animate-fade-in">
-      <div
+      <button
+        type="button"
+        tabIndex={-1}
+        aria-label="Fechar pelo fundo"
         className="absolute inset-0 bg-charcoal/40 backdrop-blur-[2px]"
-        role="presentation"
         onClick={onClose}
-        onKeyDown={(e) => { if (e.key === 'Escape' || e.key === 'Enter') onClose(); }}
       />
-      <div
+      <dialog
+        open
         ref={ref}
-        className={`relative w-full ${maxW} bg-off-white rounded-2xl shadow-overlay animate-scale-in border border-border-passive`}
-        role="dialog"
+        className={`relative inset-auto m-0 w-full ${maxW} bg-off-white p-0 text-inherit rounded-2xl shadow-overlay animate-scale-in border border-border-passive`}
         aria-modal="true"
         aria-labelledby={titleId}
-        tabIndex={-1}
+        aria-describedby={description ? descriptionId : undefined}
       >
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-border-passive">
           <div>
             <h3 id={titleId} className="text-base font-semibold text-charcoal">{title}</h3>
-            {description && <p className="text-sm text-muted mt-0.5">{description}</p>}
+            {description && <p id={descriptionId} className="text-sm text-muted mt-0.5">{description}</p>}
           </div>
-          <button onClick={onClose} className="text-muted hover:text-charcoal p-1 -mr-1 rounded-md hover:bg-cream-surface transition-colors" aria-label="Fechar">
+          <button type="button" onClick={onClose} className="text-muted hover:text-charcoal p-1 -mr-1 rounded-md hover:bg-cream-surface transition-colors" aria-label="Fechar">
             <X size={18} />
           </button>
         </div>
         <div className="px-6 py-5 max-h-[70vh] overflow-y-auto">{children}</div>
         {footer && <div className="px-6 py-4 border-t border-border-passive bg-cream/40 rounded-b-2xl flex justify-end gap-2">{footer}</div>}
-      </div>
+      </dialog>
     </div>
   );
 }
@@ -105,6 +115,7 @@ function OpenConfirmModal({
 }: Readonly<Omit<ConfirmModalProps, 'open'>>) {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const passwordId = useId();
 
   return (
     <Modal open onClose={onClose} title={title} size="sm"
@@ -118,18 +129,20 @@ function OpenConfirmModal({
       <div className={`text-sm ${destructive ? 'text-danger' : 'text-muted'}`}>{message}</div>
       {requirePassword && (
         <div className="mt-4">
-          <label className="block text-xs font-medium text-charcoal mb-1.5">Confirme com sua senha master</label>
+          <label htmlFor={passwordId} className="block text-xs font-medium text-charcoal mb-1.5">Confirme com sua senha master</label>
           <div className="relative">
             <input 
+              id={passwordId}
               type={showPassword ? "text" : "password"} 
               className="input pr-10" 
               placeholder="••••••••" 
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              autoFocus 
+              data-modal-initial-focus
             />
             <button
               type="button"
+              aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
               onClick={() => setShowPassword(!showPassword)}
               className="absolute inset-y-0 right-0 pr-3 flex items-center text-muted hover:text-charcoal focus:outline-none"
             >

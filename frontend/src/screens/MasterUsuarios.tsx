@@ -24,6 +24,8 @@ export function MasterUsuarios() {
   const [accessUser, setAccessUser] = useState<ManagedUser | null>(null);
   const [accessLogs, setAccessLogs] = useState<AuditLog[]>([]);
   const [loadingAccess, setLoadingAccess] = useState(false);
+  const [accessError, setAccessError] = useState(false);
+  const accessRequest = useRef<AbortController | null>(null);
   
   const [deactivateUser, setDeactivateUser] = useState<ManagedUser | null>(null);
   const [resetUser, setResetUser] = useState<ManagedUser | null>(null);
@@ -32,13 +34,11 @@ export function MasterUsuarios() {
   const [actionError, setActionError] = useState('');
   const [confirmation, setConfirmation] = useState('');
 
-  const fetchUsuarios = async () => {
+  const fetchUsuarios = async (signal: AbortSignal) => {
     try {
-      const headers = {};
-      
       const [usersRes, arenasRes] = await Promise.all([
-        fetch('/api/saas/usuarios', { headers }).then(r => r.json()),
-        fetch('/api/saas/arenas', { headers }).then(r => r.json())
+        fetch('/api/saas/usuarios', { signal }).then(r => r.json()),
+        fetch('/api/saas/arenas', { signal }).then(r => r.json())
       ]);
 
       const mappedUsers = (Array.isArray(usersRes) ? usersRes : []).map((u) => ({
@@ -52,34 +52,57 @@ export function MasterUsuarios() {
         arenaName: u.arenaName || (u.role === 'Cliente' && !u.arenaId ? 'Conta global' : 'Sem arena vinculada'),
       }));
 
-      setUsers(mappedUsers);
-      setArenas(Array.isArray(arenasRes) ? arenasRes : []);
+      if (!signal.aborted) {
+        setUsers(mappedUsers);
+        setArenas(Array.isArray(arenasRes) ? arenasRes : []);
+      }
     } catch (e) {
-      console.error('Erro ao buscar dados de usuários:', e);
+      if (!signal.aborted) console.error('Erro ao buscar dados de usuários:', e);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchUsuarios();
+    const request = new AbortController();
+    void fetchUsuarios(request.signal);
+    return () => {
+      request.abort();
+      accessRequest.current?.abort();
+    };
   }, []);
 
   const handleOpenAccess = async (u: ManagedUser) => {
+    accessRequest.current?.abort();
+    const request = new AbortController();
+    accessRequest.current = request;
     setAccessUser(u);
     setLoadingAccess(true);
     setAccessLogs([]);
+    setAccessError(false);
     try {
       const res = await fetch(`/api/saas/usuarios/${u.id}/acessos`, {
-        headers: {}
+        signal: request.signal,
       });
+      if (!res.ok) throw new Error('Falha ao consultar acessos');
       const data = await res.json();
-      setAccessLogs(data);
-    } catch (e) {
-      console.error(e);
+      if (!Array.isArray(data)) throw new Error('Resposta de acessos inválida');
+      if (!request.signal.aborted) setAccessLogs(data);
+    } catch {
+      if (!request.signal.aborted) setAccessError(true);
     } finally {
-      setLoadingAccess(false);
+      if (!request.signal.aborted) {
+        accessRequest.current = null;
+        setLoadingAccess(false);
+      }
     }
+  };
+
+  const closeAccess = () => {
+    accessRequest.current?.abort();
+    accessRequest.current = null;
+    setAccessUser(null);
+    setAccessLogs([]);
   };
 
   const closeUserAction = () => {
@@ -231,10 +254,10 @@ export function MasterUsuarios() {
                     <td className="px-5 py-3 text-muted">{u.arenaName}</td>
                     <td className="px-5 py-3"><span className="capitalize">{u.roleOriginal || u.role}</span></td>
                     <td className="px-5 py-3"><Badge status={u.status === 'ativo' ? 'ativo' : 'desativado'}>{u.status === 'ativo' ? '● Ativo' : '● Inativo'}</Badge></td>
-                    <td className="px-5 py-3"><button className="master-access-link" onClick={() => handleOpenAccess(u)}>Consultar acessos</button></td>
+                    <td className="px-5 py-3"><button className="master-access-link" onClick={() => { void handleOpenAccess(u); }}>Consultar acessos</button></td>
                     <td className="px-5 py-3">
                       <div className="master-row-actions">
-                        <button onClick={() => handleOpenAccess(u)} title="Últimos acessos" className="p-1.5 rounded-md text-muted hover:text-charcoal hover:bg-cream-surface transition-colors"><History size={15} /></button>
+                        <button onClick={() => { void handleOpenAccess(u); }} title="Últimos acessos" className="p-1.5 rounded-md text-muted hover:text-charcoal hover:bg-cream-surface transition-colors"><History size={15} /></button>
                         <button onClick={() => setResetUser(u)} title="Resetar senha" className="p-1.5 rounded-md text-muted hover:text-charcoal hover:bg-cream-surface transition-colors"><KeyRound size={15} /></button>
                         <button onClick={() => setDeactivateUser(u)} title={u.status === 'ativo' ? 'Desativar' : 'Ativar'} className={`p-1.5 rounded-md transition-colors ${u.status === 'ativo' ? 'text-warning hover:bg-warning-soft' : 'text-success hover:bg-success-soft'}`}><Power size={15} /></button>
                       </div>
@@ -249,12 +272,18 @@ export function MasterUsuarios() {
       </Card>
 
       {/* Access history */}
-      <Modal open={!!accessUser} onClose={() => setAccessUser(null)} title="Últimos acessos" description={accessUser?.email}>
-        {loadingAccess ? (
-          <div className="py-8 text-center text-charcoal animate-pulse">Carregando acessos...</div>
-        ) : accessLogs.length === 0 ? (
+      <Modal open={!!accessUser} onClose={closeAccess} title="Últimos acessos" description={accessUser?.email}>
+        {loadingAccess && <div role="status" className="py-8 text-center text-charcoal animate-pulse">Carregando acessos...</div>}
+        {!loadingAccess && accessError && accessUser && (
+          <div className="space-y-3">
+            <p role="alert" className="text-sm text-danger">Não foi possível carregar os acessos.</p>
+            <Button variant="secondary" onClick={() => { void handleOpenAccess(accessUser); }}>Tentar novamente</Button>
+          </div>
+        )}
+        {!loadingAccess && !accessError && accessLogs.length === 0 && (
           <EmptyState message="Nenhum log de acesso encontrado para este usuário." />
-        ) : (
+        )}
+        {!loadingAccess && !accessError && accessLogs.length > 0 && (
           <ol className="relative border-l border-border-passive ml-2 space-y-3">
             {accessLogs.map((l, i) => (
               <li key={i} className="pl-4">

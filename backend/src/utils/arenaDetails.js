@@ -1,9 +1,13 @@
 const { httpError } = require('./security');
 
+function hasInvalidCharacter(value) {
+  return value.includes('\r') || value.includes('\n') || value.includes('\0');
+}
+
 function validateArenaDetails(body) {
   for (const [field, limit] of [['nome', 150], ['endereco', 500], ['telefone', 30], ['email', 254]]) {
     if (body[field] === undefined) continue;
-    if (typeof body[field] !== 'string' || body[field].length > limit || /[\r\n\x00]/.test(body[field])) {
+    if (typeof body[field] !== 'string' || body[field].length > limit || hasInvalidCharacter(body[field])) {
       throw httpError(400, `Informe um valor válido para ${field}.`);
     }
     body[field] = body[field].trim();

@@ -2,6 +2,7 @@ const { spawnSync, execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { suites } = require('../tests/suites.cjs');
+const coverage = require('./sonar-coverage.cjs');
 
 const root = path.resolve(__dirname, '..');
 const npmCli = process.env.npm_execpath;
@@ -13,7 +14,11 @@ if (!npmCli || !fs.existsSync(npmCli)) {
 const startedAt = new Date().toISOString();
 const reportDir = path.join(root, 'artifacts', 'homologacao', startedAt.replace(/[:.]/g, '-'));
 fs.mkdirSync(reportDir, { recursive: true });
-const testSteps = Object.values(suites).map(({ name, directory, script }) => [name, directory, script]);
+const collectCoverage = process.argv.includes('--coverage');
+if (collectCoverage) fs.rmSync(path.join(root, coverage.output), { force: true });
+const testSteps = Object.values(suites).map(({ name, directory, script }) => [
+  name, directory, script, collectCoverage && coverage.projects.includes(directory) ? coverage.coverageArgs : [],
+]);
 const steps = [
   ...testSteps,
   ['frontend-types', 'frontend', 'typecheck'],
@@ -55,7 +60,8 @@ for (const [name, project, script, args = []] of steps) {
         ...(testSteps.some(([step]) => step === name) ? { NODE_ENV: 'test', EMAIL_USER: '', EMAIL_PASS: '' } : {})
       },
       stdio: ['ignore', fd, fd],
-      timeout: 10 * 60 * 1000,
+      // Coverage adds process startup and remapping work, especially on Windows.
+      timeout: (collectCoverage && coverage.projects.includes(project) && script === 'test' ? 20 : 10) * 60 * 1000,
       windowsHide: true
     });
   } finally {
@@ -70,6 +76,15 @@ for (const [name, project, script, args = []] of steps) {
 }
 report.finishedAt = new Date().toISOString();
 report.sourceUnchanged = report.sourceDigest === source.digest(JSON.stringify(source.inventory(root)));
+if (collectCoverage && report.results.every(result => result.passed) && report.sourceUnchanged) {
+  try {
+    report.coverage = coverage.mergeCoverage(root);
+    report.results.push({ name: 'sonar-coverage', passed: true });
+  } catch (error) {
+    report.results.push({ name: 'sonar-coverage', passed: false, error: error.message });
+    console.error(error.message);
+  }
+}
 report.automatedPassed = report.results.every(result => result.passed) && report.sourceUnchanged;
 if (!report.sourceUnchanged) console.log('Os arquivos mudaram durante a validação; execute novamente para validar a versão final.');
 saveReport();

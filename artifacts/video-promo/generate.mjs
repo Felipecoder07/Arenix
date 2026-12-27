@@ -1,13 +1,19 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const project = path.resolve(here, '../..');
 const outputDir = path.join(here, 'frames');
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const ffmpeg = 'C:/Program Files/BlueStacks_nxt/ffmpeg.exe';
+const systemDirectory = path.join(process.env.SystemRoot || 'C:/Windows', 'System32');
+const powershell = path.join(systemDirectory, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const subprocessEnv = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PATH')),
+  PATH: systemDirectory,
+};
 const lime = '#C8F04B';
 const bg = '#0B130F';
 const white = '#F2F6F0';
@@ -40,16 +46,19 @@ for (const [i, scene] of scenes.entries()) {
   const svgPath = path.join(outputDir, `scene-${String(i+1).padStart(2,'0')}.svg`);
   const pngPath = path.join(outputDir, `scene-${String(i+1).padStart(2,'0')}.png`);
   writeFileSync(svgPath, svg, 'utf8');
-  execFileSync(edge, ['--headless=new','--disable-gpu','--hide-scrollbars','--force-device-scale-factor=1','--window-size=1080,1920',`--screenshot=${pngPath}`,`file:///${svgPath.replaceAll('\\','/')}`], { stdio:'ignore' });
+  execFileSync(edge, ['--headless=new','--disable-gpu','--hide-scrollbars','--force-device-scale-factor=1','--window-size=1080,1920',`--screenshot=${pngPath}`,pathToFileURL(svgPath).href], { stdio:'ignore', env: subprocessEnv });
 }
 
-const ps = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $files=@(${scenes.map((_,i)=>`'${path.join(outputDir,`scene-${String(i+1).padStart(2,'0')}.png`)}'`).join(',')}); foreach($file in $files){ $bmp=[System.Drawing.Bitmap]::FromFile($file); try { $rect=New-Object System.Drawing.Rectangle(0,0,$bmp.Width,$bmp.Height); $data=$bmp.LockBits($rect,[System.Drawing.Imaging.ImageLockMode]::ReadOnly,[System.Drawing.Imaging.PixelFormat]::Format24bppRgb); try { $bytes=New-Object byte[] ($data.Stride*$data.Height); [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0,$bytes,0,$bytes.Length); [System.IO.File]::WriteAllBytes([System.IO.Path]::ChangeExtension($file,'.bgr'),$bytes) } finally { $bmp.UnlockBits($data) } } finally { $bmp.Dispose() } }`;
-execFileSync('powershell.exe',['-NoProfile','-Command',ps],{stdio:'inherit'});
+const ps = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $files=1..([int]$env:PROMO_FRAME_COUNT) | ForEach-Object { Join-Path $env:PROMO_FRAME_DIRECTORY ('scene-{0:D2}.png' -f $_) }; foreach($file in $files){ $bmp=[System.Drawing.Bitmap]::FromFile($file); try { $rect=New-Object System.Drawing.Rectangle(0,0,$bmp.Width,$bmp.Height); $data=$bmp.LockBits($rect,[System.Drawing.Imaging.ImageLockMode]::ReadOnly,[System.Drawing.Imaging.PixelFormat]::Format24bppRgb); try { $bytes=New-Object byte[] ($data.Stride*$data.Height); [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0,$bytes,0,$bytes.Length); [System.IO.File]::WriteAllBytes([System.IO.Path]::ChangeExtension($file,'.bgr'),$bytes) } finally { $bmp.UnlockBits($data) } } finally { $bmp.Dispose() } }`;
+execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', ps], {
+  stdio: 'inherit',
+  env: { ...subprocessEnv, PROMO_FRAME_DIRECTORY: outputDir, PROMO_FRAME_COUNT: String(scenes.length) },
+});
 
 const args = ['-y'];
 for (let i=1; i<=scenes.length; i++) args.push('-f','rawvideo','-pixel_format','bgr24','-video_size','1080x1920','-framerate','30','-i',path.join(outputDir,`scene-${String(i).padStart(2,'0')}.bgr`));
 const chains = scenes.map((_,i)=>`[${i}:v]zoompan=z='min(zoom+0.00035,1.06)':d=120:s=1080x1920:fps=30,setsar=1,format=yuv420p[v${i}]`).join(';');
 const joined = scenes.map((_,i)=>`[v${i}]`).join('');
 args.push('-filter_complex',`${chains};${joined}concat=n=${scenes.length}:v=1:a=0[outv]`,'-map','[outv]','-an','-c:v','mpeg4','-q:v','3','-r','30','-movflags','+faststart',path.join(project,'artifacts','video-promo-courtmanager.mp4'));
-execFileSync(ffmpeg,args,{stdio:'inherit'});
+execFileSync(ffmpeg,args,{stdio:'inherit',env:subprocessEnv});
 console.log(`Created ${path.join(project,'artifacts','video-promo-courtmanager.mp4')}`);

@@ -14,7 +14,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function setup(manual: boolean) {
+function setup(manual: boolean, paymentHistory?: Promise<ReturnType<typeof response>>) {
   vi.stubGlobal('React', React);
   const date = new Date();
   const today = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -32,14 +32,16 @@ function setup(manual: boolean) {
     if (url === chargePath && init?.method === 'POST') return charge.promise;
     if (url === paymentPath && init?.method === 'POST') return payment.promise;
     if (url === statusPath) return response({ status_pagamento: 'Parcial', transacao_status: approved ? 'Pago' : 'Pendente' });
+    if (paymentHistory && url === '/api/pagamentos/reserva/1') return paymentHistory;
     if (url.includes('/grade')) return response({ quadras: [court], reservas: [reservation], bloqueios: [] });
     if (url === '/api/quadras') return response([court]);
     return response([]);
   });
   vi.stubGlobal('fetch', fetchMock);
-  render(<MemoryRouter><AdminReservas /></MemoryRouter>);
+  const { unmount } = render(<MemoryRouter><AdminReservas /></MemoryRouter>);
   return {
     fetchMock,
+    unmount,
     approve: () => { approved = true; },
     issueCharge: (expiresAt?: string) => charge.resolve(response({
       gateway_ref: manual ? 'PIX_ESTATICO_1' : '991',
@@ -106,6 +108,40 @@ it('registra uma vez o Pix por chave no valor da cobrança após a conferência'
   recordPayment();
   await screen.findByText('Pagamento confirmado manualmente com sucesso!');
   expect(screen.queryByAltText('QR Code Pix')).toBeNull();
+});
+
+it('mantém a cobrança atual quando a área de transferência recusa o Pix', async () => {
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const writeText = vi.fn().mockRejectedValueOnce(new Error('Denied')).mockResolvedValueOnce(undefined);
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  try {
+    const { fetchMock, issueCharge } = setup(true);
+    await requestCharge();
+    issueCharge();
+    const copy = await screen.findByRole('button', { name: 'Copiar', exact: true });
+    fireEvent.click(copy);
+    await screen.findByText(/Não foi possível copiar o código Pix/);
+    expect(screen.getByDisplayValue('pix-code')).toBeInTheDocument();
+    expect(screen.queryByText(/Chave Pix copiada/)).toBeNull();
+    fireEvent.click(copy);
+    await screen.findByText(/Chave Pix copiada/);
+    expect(writeText).toHaveBeenLastCalledWith('pix-code');
+    expect(fetchMock.mock.calls.filter(([url]) => url === chargePath)).toHaveLength(1);
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+  }
+});
+
+it('cancela a consulta de pagamentos pendente ao sair da Agenda', async () => {
+  const history = Promise.withResolvers<ReturnType<typeof response>>();
+  const { fetchMock, unmount } = setup(true, history.promise);
+  fireEvent.click((await screen.findAllByText('Cliente Pix Agenda', { exact: true }))[0]);
+  const historyRequest = () => fetchMock.mock.calls.find(([url]) => url === '/api/pagamentos/reserva/1');
+  await waitFor(() => expect(historyRequest()?.[1]?.signal?.aborted).toBe(false));
+  unmount();
+  expect(historyRequest()?.[1]?.signal?.aborted).toBe(true);
+  history.resolve(response([{ valor: 12300 }]));
 });
 
 it('retira o código da Agenda quando a cobrança vence com o modal aberto', async () => {

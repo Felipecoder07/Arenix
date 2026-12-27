@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { enterpriseContactUrl } from '../../utils/commercialContact';
 import { privacyPolicyUrl, termsOfUseUrl } from '../../utils/publicLegalLinks';
 import { diasDeTrial, useCommercialSignup } from '../../hooks/useCommercialSignup';
@@ -64,6 +64,8 @@ const STATS = [
   { value: '12h', label: 'economizadas por semana' },
   { value: '4.9/5', label: 'avaliação de quem utiliza' },
 ];
+const footerLinkStyle = { fontSize: 13, color: '#6A7D72', fontFamily: 'Inter, sans-serif', textDecoration: 'none' };
+
 const NAV_LINKS = [
   { label: 'Produto', id: 'produto' },
   { label: 'Recursos', id: 'recursos' },
@@ -400,6 +402,7 @@ export function LandingPage() {
   const cycle = annual ? 'anual' : 'mensal';
   const { catalog, retry: retryCatalog } = useSignupCatalog();
   const plans = catalog.status === 'ready' ? catalog.plans : [];
+  const visiblePlans = plans.filter(plan => cyclePrice(plan, cycle) > 0);
   const annualOffers = plans.filter(p => cyclePrice(p, 'anual') > 0)
     .map(p => annualPricing(cyclePrice(p, 'mensal'), cyclePrice(p, 'anual') / 12));
   const bestDiscount = annualOffers.reduce<(typeof annualOffers)[number] | null>((best, offer) =>
@@ -419,10 +422,10 @@ export function LandingPage() {
       {/* Navbar */}
       <nav style={{ width: '100%', display: 'flex', justifyContent: 'center', padding: '24px 32px', position: 'relative', zIndex: 30 }}>
         <div style={{ width: '100%', maxWidth: 1200, display: 'flex', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }} onClick={() => navigate('/')}>
+          <Link to="/" style={{ display: 'flex', alignItems: 'center', gap: 10, textDecoration: 'none' }}>
             <div style={{ width: 28, height: 28, background: '#C8F04B', borderRadius: 8 }} />
             <span style={{ fontSize: 20, color: '#F2F6F0', fontWeight: 700, fontFamily: "'Space Grotesk', system-ui, sans-serif" }}>CourtManager</span>
-          </div>
+          </Link>
           <div style={{ display: 'flex', alignItems: 'center', gap: 36 }}>
             {NAV_LINKS.map((l) => (
               <a
@@ -566,14 +569,17 @@ export function LandingPage() {
               )}
             </button>
           </div>
-          {catalog.status === 'loading' && <p style={{ color: '#A0B2A7' }}>Consultando planos…</p>}
+          {catalog.status === 'loading' && <p role="status" style={{ color: '#A0B2A7' }}>Consultando planos…</p>}
           {catalog.status === 'error' && (
             <p role="alert" style={{ color: '#A0B2A7' }}>
-              Não foi possível carregar o catálogo. <button type="button" onClick={retryCatalog}>Tentar novamente</button>
+              Não foi possível carregar o catálogo. <button type="button" onClick={retryCatalog} aria-label="Tentar carregar os planos novamente">Tentar novamente</button>
             </p>
           )}
+          {catalog.status === 'ready' && visiblePlans.length === 0 && (
+            <p role="status" style={{ color: '#A0B2A7' }}>Não há planos com contratação online neste ciclo.</p>
+          )}
           <div style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 270px), 1fr))', gap: 20, marginTop: 16 }}>
-            {plans.filter(p => cyclePrice(p, cycle) > 0).map(p => (
+            {visiblePlans.map(p => (
               <PricingCard
                 key={p.id}
                 plan={{
@@ -649,16 +655,17 @@ export function LandingPage() {
             {/* Links 1 - Produto */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <span style={{ fontSize: 13, color: '#F2F6F0', fontWeight: 700, fontFamily: 'Inter, sans-serif' }}>Produto</span>
-              {['Funcionalidades', 'Preços', 'Entrar como Arena', 'Criar conta'].map((l) => (
-                <span key={l} onClick={() => { if (l === 'Entrar como Arena') navigate('/login'); if (l === 'Criar conta') navigate('/cadastro'); }} style={{ fontSize: 13, color: '#6A7D72', cursor: 'pointer', fontFamily: 'Inter, sans-serif' }}>{l}</span>
-              ))}
+              <a href="#recursos" style={footerLinkStyle}>Funcionalidades</a>
+              <a href="#precos" style={footerLinkStyle}>Preços</a>
+              <Link to="/login" style={footerLinkStyle}>Entrar como Arena</Link>
+              <Link to="/cadastro" style={footerLinkStyle}>Criar conta</Link>
             </div>
 
             {/* Links 2 - Contato */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <span style={{ fontSize: 13, color: '#F2F6F0', fontWeight: 700, fontFamily: 'Inter, sans-serif' }}>Contato</span>
-              <span onClick={() => window.open(enterpriseContactUrl, '_blank')} style={{ fontSize: 13, color: '#6A7D72', cursor: 'pointer', fontFamily: 'Inter, sans-serif' }}>Suporte técnico</span>
-              <span onClick={() => window.open(enterpriseContactUrl, '_blank')} style={{ fontSize: 13, color: '#6A7D72', cursor: 'pointer', fontFamily: 'Inter, sans-serif' }}>Vendas</span>
+              <a href={enterpriseContactUrl} target="_blank" rel="noopener noreferrer" style={footerLinkStyle}>Suporte técnico</a>
+              <a href={enterpriseContactUrl} target="_blank" rel="noopener noreferrer" style={footerLinkStyle}>Vendas</a>
               <span style={{ fontSize: 13, color: '#6A7D72', cursor: 'pointer', fontFamily: 'Inter, sans-serif' }}>Central de Ajuda</span>
             </div>
 

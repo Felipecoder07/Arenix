@@ -2,6 +2,7 @@ const supertest = require('supertest');
 const app = require('../src/app');
 const db = require('../src/config/database');
 const initDb = require('../src/config/init_db');
+const { getTodayString } = require('../src/utils/dateUtils');
 
 describe('Testes de Integração de Estresse — Conta Universal Multiarena (Modelo A)', () => {
   const slugArena1 = 'arena-alpha-test';
@@ -110,6 +111,8 @@ describe('Testes de Integração de Estresse — Conta Universal Multiarena (Mod
 
   it('5. Deve garantir isolamento total de reservas entre arenas', async () => {
     // 5a. Atleta faz reserva na Arena Alpha
+    const tomorrow = new Date(getTodayString('America/Sao_Paulo') + 'T12:00:00Z');
+    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
     const resBookingAlpha = await supertest(app)
       .post(`/api/public/tenant/${slugArena1}/agendar`)
       .set('Cookie', sessionGlobal.cookie)
@@ -118,7 +121,7 @@ describe('Testes de Integração de Estresse — Conta Universal Multiarena (Mod
         nome: 'Atleta Universal',
         telefone: '11988887777',
         quadra_id: 9981,
-        data_reserva: '2026-12-20',
+        data_reserva: tomorrow.toISOString().slice(0, 10),
         hora_inicio: '18:00',
         hora_fim: '19:00'
       });
