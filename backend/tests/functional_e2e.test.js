@@ -282,6 +282,151 @@ async function openManagerScreen(screen) {
 }
 
 describe('rodada complementar', () => {
+  it('landing mantém os planos e permite navegar pelo rodapé com teclado e mouse', async () => {
+    const origin = sites[0].origin;
+    await page.goto(origin);
+    const footer = page.locator('footer');
+    const link = name => footer.getByRole('link', { name, exact: true });
+    await page.locator('#precos .pc-name').nth(2).waitFor();
+    expect(await page.getByText('Não foi possível verificar a oferta de cadastro.', { exact: false }).count()).toBe(0);
+    await link('Funcionalidades').click();
+    await page.waitForURL(origin + '/#recursos');
+    await link('Funcionalidades').focus();
+    await page.keyboard.press('Tab');
+    expect(await link('Preços').evaluate(el => el === document.activeElement)).toBe(true);
+    await page.keyboard.press('Enter');
+    await page.waitForURL(origin + '/#precos');
+    for (const name of ['Suporte técnico', 'Vendas']) {
+      const contact = link(name);
+      expect(new URL(await contact.getAttribute('href')).hostname).toBe('wa.me');
+      expect(await contact.getAttribute('target')).toBe('_blank');
+      expect(await contact.getAttribute('rel')).toContain('noopener');
+    }
+    await link('Preços').focus();
+    await page.keyboard.press('Tab');
+    expect(await link('Entrar como Arena').evaluate(el => el === document.activeElement)).toBe(true);
+    await page.keyboard.press('Enter');
+    await page.waitForURL(origin + '/login');
+    await page.goto(origin);
+    await link('Criar conta').click();
+    await page.waitForURL(origin + '/cadastro');
+  }, 60000);
+
+  it('falha no pré-carregamento preserva o relatório ativo e permite nova consulta', async () => {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const occupancy = '**/api/relatorios/ocupacao?*';
+    await page.route(occupancy, route => route.abort(), { times: 1 });
+    const failed = page.waitForEvent('requestfailed', req => req.url().includes('/api/relatorios/ocupacao?'));
+    await openManagerScreen('Relatórios');
+    await failed;
+    const panel = page.getByRole('tabpanel', { name: 'Faturamento' });
+    await panel.waitFor();
+    expect(await panel.getAttribute('aria-busy')).toBe('false');
+    const [response] = await Promise.all([
+      page.waitForResponse(res => res.url().includes('/api/relatorios/ocupacao?')),
+      page.getByRole('tab', { name: 'Ocupação', exact: true }).click(),
+    ]);
+    expect(response.status()).toBe(200);
+    await page.getByRole('tabpanel', { name: 'Ocupação' }).waitFor();
+    await page.locator('#report-content[aria-busy="false"]').waitFor();
+    expect(errors).toEqual([]);
+  }, 60000);
+
+  it('relatório repete a página e os filtros que falharam', async () => {
+    await loginStaff();
+    let failed = 0;
+    await page.route('**/api/relatorios/reservas?*', route => {
+      const params = new URL(route.request().url()).searchParams;
+      const number = Number(params.get('pagina'));
+      if (number === 2 && failed < 2) {
+        failed += 1;
+        return failed === 1
+          ? route.fulfill({ status: 503, json: { error: 'Relatório temporariamente indisponível.' } })
+          : route.fulfill({ status: 503, contentType: 'text/html', body: '<p>Serviço indisponível</p>' });
+      }
+      return route.fulfill({ json: { reservas: [], paginacao: { pagina: number, total: 51, totalPaginas: 2 } } });
+    });
+    await page.goto(sites[0].origin + '/admin/relatorios?aba=reservas');
+    const quadra = page.locator('#rel-quadra');
+    const isReport = res => new URL(res.url()).pathname === '/api/relatorios/reservas';
+    await page.getByText('Página 1 de 2', { exact: true }).waitFor();
+    await quadra.selectOption('1');
+    await Promise.all([
+      page.waitForResponse(res => isReport(res) && new URL(res.url()).searchParams.get('quadra_id') === '1'),
+      page.getByRole('button', { name: 'Gerar Relatório', exact: true }).click(),
+    ]);
+    await quadra.selectOption('');
+    const [failure] = await Promise.all([
+      page.waitForResponse(res => isReport(res) && res.status() === 503),
+      page.getByRole('button', { name: 'Próxima', exact: true }).click(),
+    ]);
+    const [retried] = await Promise.all([
+      page.waitForResponse(isReport),
+      page.getByRole('button', { name: 'Tentar novamente', exact: true }).click(),
+    ]);
+    expect(new URL(retried.url()).search).toBe(new URL(failure.url()).search);
+    await page.getByText('Não foi possível gerar o relatório.', { exact: true }).waitFor();
+    const [recovered] = await Promise.all([
+      page.waitForResponse(isReport),
+      page.getByRole('button', { name: 'Tentar novamente', exact: true }).click(),
+    ]);
+    expect(new URL(recovered.url()).search).toBe(new URL(failure.url()).search);
+    await page.getByText('Página 2 de 2', { exact: true }).waitFor();
+    expect(await quadra.inputValue()).toBe('');
+    expect(await page.getByRole('button', { name: 'Exportar relatório' }).isEnabled()).toBe(true);
+  }, 60000);
+
+  it('landing explica quando o catálogo não tem planos online para o ciclo', async () => {
+    await page.route('**/api/auth/planos', route => route.fulfill({ json: [{
+      id: 1, nome: 'Basic', max_quadras: 2, max_usuarios: 3, valor_mensal: 80, valor_anual: 0,
+    }] }));
+    await page.goto(sites[0].origin);
+    const pricing = page.locator('#precos');
+    await pricing.getByText('Básico', { exact: true }).waitFor();
+    await pricing.getByRole('button', { name: 'Anual', exact: true }).click();
+    expect(await pricing.getByText('Não há planos com contratação online neste ciclo.', { exact: true }).count()).toBe(1);
+    await pricing.getByRole('button', { name: 'Falar com vendas', exact: true }).waitFor();
+    await pricing.getByRole('button', { name: 'Mensal', exact: true }).click();
+    await pricing.getByText('Básico', { exact: true }).waitFor();
+  }, 60000);
+
+  it('landing recupera catálogo e oferta separadamente e mantém o ciclo anual', async () => {
+    let plansRequests = 0;
+    let offerRequests = 0;
+    let plansUnavailable = true;
+    let offerUnavailable = true;
+    await page.route('**/api/auth/planos', route => {
+      plansRequests += 1;
+      return plansUnavailable ? route.fulfill({ status: 503 }) : route.fulfill({ json: [{
+        id: 1, nome: 'Basic', max_quadras: 2, max_usuarios: 3, valor_mensal: 80, valor_anual: 64,
+      }] });
+    });
+    await page.route('**/api/auth/cadastro-comercial', route => {
+      offerRequests += 1;
+      return offerUnavailable ? route.fulfill({ status: 503 }) : route.fulfill({ json: {
+        habilitado: true, trial_dias: 14, termos_url: null, privacidade_url: null,
+      } });
+    });
+    await page.goto(sites[0].origin);
+    const pricing = page.locator('#precos');
+    await pricing.getByRole('alert').waitFor();
+    await page.getByText('Não foi possível verificar a oferta de cadastro.', { exact: true }).waitFor();
+    await pricing.getByRole('button', { name: /^Anual/ }).click();
+    const originalOfferRequests = offerRequests;
+    plansUnavailable = false;
+    await pricing.getByRole('button', { name: 'Tentar carregar os planos novamente' }).click();
+    await pricing.getByText('Básico', { exact: true }).waitFor();
+    expect(await pricing.getByRole('button', { name: /^Anual/ }).getAttribute('aria-pressed')).toBe('true');
+    expect(offerRequests).toBe(originalOfferRequests);
+    const requestsAfterPlansRetry = plansRequests;
+    offerUnavailable = false;
+    await page.getByRole('button', { name: 'Tentar novamente', exact: true }).click();
+    await page.getByRole('button', { name: 'Testar 14 dias grátis' }).waitFor();
+    expect(plansRequests).toBe(requestsAfterPlansRetry);
+    expect(await pricing.getByRole('button', { name: /^Anual/ }).getAttribute('aria-pressed')).toBe('true');
+  }, 60000);
+
   it.each([
     ['Faturamento', 'faturamento'],
     ['Ocupação', 'ocupacao'],
@@ -335,6 +480,9 @@ describe('rodada complementar', () => {
   it('cliente atualiza o nome no perfil do portal e consulta o valor persistido', async () => {
     await athleteLogin();
     await page.getByRole('button', { name: 'Meu Perfil', exact: true }).click();
+    // O nome inicial vem da sessão; o CPF é preenchido somente após carregar o perfil.
+    await expect.poll(() => page.getByPlaceholder('000.000.000-00').inputValue(), { timeout: 10000 })
+      .toBe('11111111111');
     const name = 'Atleta Perfil Atualizado';
     await page.getByPlaceholder('Seu Nome Completo').fill(name);
     const [saved] = await Promise.all([
@@ -342,10 +490,13 @@ describe('rodada complementar', () => {
       page.getByRole('button', { name: 'Salvar Dados Pessoais' }).click(),
     ]);
     expect(saved.ok()).toBe(true);
+    expect(saved.request().postDataJSON()).toMatchObject({ nome: name });
     await page.getByText('Dados pessoais atualizados!').waitFor();
+    expect(await db.getAsync('SELECT nome FROM Clientes WHERE id=1 AND tenant_id=1')).toEqual({ nome: name });
     await page.reload();
     await page.getByRole('button', { name: 'Meu Perfil', exact: true }).click();
-    expect(await page.getByPlaceholder('Seu Nome Completo').inputValue()).toBe(name);
+    await expect.poll(() => page.getByPlaceholder('Seu Nome Completo').inputValue(), { timeout: 10000 })
+      .toBe(name);
   }, 60000);
 });
 
@@ -1662,6 +1813,25 @@ describe.runIf(runExpandedMatrix)('matriz ampliada de reservas e pagamentos', ()
     expect(provider.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1);
   }, 60000);
 
+  it('QA-04 Caixa copia o link da arena e fecha o menu pelo teclado', async () => {
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async value => { window.__copiedArenaLink = value; } },
+      });
+    });
+    await openManagerScreen('Pagamentos');
+    await page.getByRole('button', { name: 'Portal do Cliente', exact: true }).press('Enter');
+    const link = page.locator('input[readonly][value*="/arena/arena-a"]');
+    await link.waitFor();
+    const expected = await link.inputValue();
+    await page.getByRole('button', { name: 'Copiar link', exact: true }).press('Enter');
+    await page.getByRole('button', { name: 'Link copiado', exact: true }).waitFor();
+    expect(await page.evaluate(() => window.__copiedArenaLink)).toBe(expected);
+    await page.getByRole('button', { name: 'Fechar menu do Portal do Cliente', exact: true }).press('Enter');
+    await link.waitFor({ state: 'hidden' });
+  }, 60000);
+
   it('QA-04 Caixa recusa pagamento acima do saldo e registra estorno manual', async () => {
     await openManagerScreen('Pagamentos');
     const register = page.locator('[data-pencil-name="Registrar Melhorado #1"]');
@@ -1895,6 +2065,30 @@ describe.runIf(runExpandedMatrix)('matriz ampliada de reservas e pagamentos', ()
     expect(provider.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1);
   }, 60000);
 
+  it('convite de colaborador recusado mantém a conta na lista e orienta recuperação', async () => {
+    await db.runAsync("UPDATE Arenas SET plano_id=(SELECT id FROM PlanosSaaS WHERE nome='Pro') WHERE id=1");
+    await openManagerScreen('Configurações');
+    await page.getByRole('button', { name: 'Usuários', exact: true }).click();
+    await page.locator('[data-pencil-name="Novo Usuário"]').click();
+    const form = page.locator('[data-pencil-name="Modal Novo Usuário"]');
+    const email = 'equipe-smtp-recusado@example.test';
+    await form.locator('input[type=text]').fill('Equipe SMTP Recusado');
+    await form.locator('input[type=email]').fill(email);
+    await form.locator('select').selectOption('Recepcionista');
+    sendEmail.mockResolvedValueOnce(false);
+    const [created] = await Promise.all([
+      page.waitForResponse(res => res.url().endsWith('/api/usuarios') && res.request().method() === 'POST'),
+      form.getByRole('button', { name: 'Criar usuário', exact: true }).click(),
+    ]);
+    expect(created.status()).toBe(201);
+    expect(await created.json()).toMatchObject({ email_enviado: false, convite_status: 'falhou' });
+    await page.getByText(/Usuário criado, mas o convite não foi enviado.*Esqueci minha senha/).waitFor();
+    await page.getByText(email, { exact: true }).waitFor();
+    expect(await page.getByText('Usuário criado e convite enviado!', { exact: true }).count()).toBe(0);
+    expect(await db.getAsync('SELECT tenant_id, activation_pending FROM Usuarios WHERE email=?', [email]))
+      .toEqual({ tenant_id: 1, activation_pending: 1 });
+  }, 60000);
+
   it('QA-10 gestor cria, edita e remove um colaborador na configuração', async () => {
     await db.runAsync("UPDATE Arenas SET plano_id=(SELECT id FROM PlanosSaaS WHERE nome='Pro') WHERE id=1");
     await openManagerScreen('Configurações');
@@ -1911,6 +2105,8 @@ describe.runIf(runExpandedMatrix)('matriz ampliada de reservas e pagamentos', ()
       form.getByRole('button', { name: 'Criar usuário', exact: true }).click(),
     ]);
     expect(created.ok()).toBe(true);
+    expect(await created.json()).toMatchObject({ email_enviado: true, convite_status: 'aceito' });
+    await page.getByText('Usuário criado. O serviço de e-mail aceitou o convite de ativação para envio.', { exact: true }).waitFor();
     expect(sendEmail.mock.lastCall?.[0]).toBe(email);
     const { id } = await db.getAsync('SELECT id FROM Usuarios WHERE email=? AND tenant_id=1', [email]);
     const row = page.locator('[data-pencil-name="Usuário Equipe QA"]');
@@ -2335,6 +2531,43 @@ describe.runIf(runExpandedMatrix)('matriz ampliada de lacunas locais', () => {
     expect(await page.getByRole('heading', { name: 'Escolha a data', exact: true }).isVisible()).toBe(false);
   }, 60000);
 
+  it('Agenda mostra cópia do link somente após confirmação do navegador', async () => {
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: value => new Promise((resolve, reject) => {
+          window.__agendaCopy = { value, resolve, reject };
+        }) },
+      });
+    });
+    await openManagerScreen('Reservas');
+    await page.getByRole('button', { name: 'Portal do Cliente', exact: true }).click();
+    const link = await page.locator('input[readonly][value*="/arena/arena-a"]').inputValue();
+    const copy = page.getByRole('button', { name: 'Copiar', exact: true });
+    await copy.click();
+    expect(await page.evaluate(() => window.__agendaCopy.value)).toBe(link);
+    expect(await page.getByRole('button', { name: 'Copiado!', exact: true }).count()).toBe(0);
+    await page.evaluate(() => { window.__agendaCopy.reject(new Error('Acesso negado para o teste')); });
+    await page.getByText(/Não foi possível copiar o link/).waitFor();
+    expect(await page.locator('input[readonly][value*="/arena/arena-a"]').inputValue()).toBe(link);
+
+    await copy.click();
+    await page.evaluate(() => { window.__agendaCopy.resolve(); });
+    await page.getByRole('button', { name: 'Copiado!', exact: true }).waitFor();
+  }, 60000);
+
+  it('Agenda carrega as quadras mesmo quando a consulta de clientes falha', async () => {
+    await page.route('**/api/clientes', route => route.abort());
+    const courts = page.waitForResponse(res => new URL(res.url()).pathname === '/api/quadras' && res.ok());
+    await openManagerScreen('Reservas');
+    await courts;
+    await page.getByRole('button', { name: 'Nova reserva', exact: true }).click();
+    const form = page.locator('[data-pencil-name="Modal Nova Reserva"]');
+    const quadra = form.locator('[data-pencil-name="Select Quadra"] select');
+    await quadra.selectOption('1');
+    expect(await quadra.inputValue()).toBe('1');
+  }, 60000);
+
   it('LAC-02 gestor copia o link da própria arena pela Agenda', async () => {
     const manager = sites[0].origin;
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: manager });
@@ -2428,6 +2661,70 @@ describe.runIf(runExpandedMatrix)('matriz ampliada de frentes no navegador', () 
     await athleteLogin(origin + '/arena/arena-a');
     await page.goto(origin + '/athlete/arena/arena-a');
     await page.getByRole('button', { name: 'Meu Perfil', exact: true }).waitFor();
+  }, 60000);
+
+  it('portal retira horários antigos após falha de disponibilidade e permite tentar novamente', async () => {
+    const id = (await db.runAsync("INSERT INTO Quadras(tenant_id,nome,preco_base,status,tipo,modalidades,hora_abertura,hora_fechamento) VALUES(1,'Padel Disponibilidade QA',17500,'Ativa','Padel',?,'12:00','14:00')",
+      [JSON.stringify([{ nome: 'Padel', preco: 17500 }])])).lastID;
+    const matchesCourt = request => new URL(request.url()).searchParams.get('quadra_id') === String(id);
+    let fail = true;
+    await page.route('**/disponibilidade?*', route => fail && matchesCourt(route.request())
+      ? route.fulfill({ status: 503, json: { error: 'Indisponível para teste' } })
+      : route.fallback());
+    await page.goto(sites.at(-1).origin + '/arena/arena-a');
+    const dates = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Escolha a data' }) });
+    await dates.getByRole('button').nth(1).click();
+    await page.getByRole('button', { name: /^08:00/ }).waitFor();
+    await Promise.all([
+      page.waitForResponse(res => res.status() === 503 && matchesCourt(res.request())),
+      page.getByRole('button', { name: 'Padel', exact: true }).click(),
+    ]);
+    expect(await page.getByRole('button', { name: /^08:00/ }).count()).toBe(0);
+    await page.getByText('Não foi possível carregar os horários.').waitFor();
+    fail = false;
+    await page.getByRole('button', { name: 'Tentar novamente', exact: true }).click();
+    await page.getByRole('button', { name: /12:00.*175,00/ }).waitFor();
+    expect(await page.getByRole('button', { name: /^08:00/ }).count()).toBe(0);
+  }, 60000);
+
+  it('portal cancela a consulta de data anterior e trata disponibilidade vazia', async () => {
+    await page.goto(sites.at(-1).origin + '/arena/arena-a');
+    await page.getByRole('heading', { name: 'Horários disponíveis' }).waitFor();
+    const dates = page.locator('section').filter({ has: page.getByRole('heading', { name: 'Escolha a data' }) });
+    let firstDate;
+    let releaseFirst;
+    const holdFirst = new Promise(resolve => { releaseFirst = resolve; });
+    let firstRequest;
+    const started = new Promise(resolve => { firstRequest = resolve; });
+    let empty = false;
+    await page.route('**/disponibilidade?*', async route => {
+      const date = new URL(route.request().url()).searchParams.get('data');
+      firstDate ??= date;
+      if (date === firstDate) {
+        firstRequest(route.request());
+        await holdFirst;
+        await route.fulfill({ json: { quadras: [{ slots: [{ hora_inicio: '06:00', hora_fim: '07:00', preco: 80, status: 'disponivel' }] }] } }).catch(() => {});
+        return;
+      }
+      await route.fulfill({ json: { quadras: empty ? [] : [{ slots: [{ hora_inicio: '12:00', hora_fim: '13:00', preco: 100, status: 'disponivel' }] }] } });
+    });
+    try {
+      await dates.getByRole('button').nth(1).click();
+      const oldRequest = await started;
+      const cancelled = page.waitForEvent('requestfailed', { predicate: request => request === oldRequest });
+      await dates.getByRole('button').nth(2).click();
+      await cancelled;
+      releaseFirst();
+      await page.getByRole('button', { name: /^12:00/ }).waitFor();
+      expect(await page.getByRole('button', { name: /^06:00/ }).count()).toBe(0);
+
+      empty = true;
+      await dates.getByRole('button').nth(3).click();
+      await page.getByText('Nenhum horário encontrado para esta seleção.').waitFor();
+      expect(await page.getByRole('button', { name: /^12:00/ }).count()).toBe(0);
+    } finally {
+      releaseFirst();
+    }
   }, 60000);
 
   it('LOC-04 portal muda de modalidade e usa o horário e preço da quadra selecionada', async () => {

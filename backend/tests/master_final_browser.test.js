@@ -270,6 +270,65 @@ describe('cenários locais restantes do Master', () => {
 });
 
 describe.runIf(runExpandedMatrix)('matriz ampliada do Master', () => {
+  it('Master abre a confirmação de bloqueio pelo teclado e devolve o foco ao fechar', async () => {
+    await openMasterPage();
+    await page.goto(origin + '/master/arenas');
+    const opener = page.getByRole('row').filter({ hasText: 'Arena A' }).getByTitle('Bloquear', { exact: true });
+    await opener.press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Bloquear arena?' });
+    const passwordInput = dialog.locator('input[type=password]');
+    await passwordInput.waitFor();
+    await expect.poll(() => passwordInput.evaluate(node => node === document.activeElement)).toBe(true);
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    expect(await opener.evaluate(node => node === document.activeElement)).toBe(true);
+
+    await opener.press('Enter');
+    const password = dialog.getByLabel('Confirme com sua senha master', { exact: true });
+    await expect.poll(() => password.evaluate(node => node === document.activeElement)).toBe(true);
+    const close = dialog.getByRole('button', { name: 'Fechar', exact: true });
+    const cancel = dialog.getByRole('button', { name: 'Cancelar', exact: true });
+    await close.focus();
+    await page.keyboard.press('Shift+Tab');
+    expect(await cancel.evaluate(node => node === document.activeElement)).toBe(true);
+    await page.keyboard.press('Tab');
+    expect(await close.evaluate(node => node === document.activeElement)).toBe(true);
+    await password.focus();
+    await page.keyboard.press('Tab');
+    const show = dialog.getByRole('button', { name: 'Mostrar senha' });
+    expect(await show.evaluate(node => node === document.activeElement)).toBe(true);
+    await page.keyboard.press('Enter');
+    expect(await password.getAttribute('type')).toBe('text');
+    await dialog.getByRole('button', { name: 'Ocultar senha' }).press('Enter');
+    expect(await password.getAttribute('type')).toBe('password');
+
+    await page.mouse.click(8, 8);
+    await dialog.waitFor({ state: 'hidden' });
+    expect(await opener.evaluate(node => node === document.activeElement)).toBe(true);
+    expect(await db.getAsync('SELECT status FROM Arenas WHERE id=1')).toEqual({ status: 1 });
+  }, 60000);
+
+  it('Master recupera a consulta de acessos após falha e mantém o usuário correto', async () => {
+    await openMasterPage();
+    await db.runAsync(
+      'INSERT INTO LogsAuditoria (tenant_id, usuario_id, evento, detalhes, ip) VALUES (?, ?, ?, ?, ?)',
+      [1, 6, 'Acesso de teste do gestor', 'Arena A', '192.0.2.6'],
+    );
+    await page.route('**/api/saas/usuarios/6/acessos', route =>
+      route.fulfill({ status: 503, json: { error: 'Indisponível para teste' } }), { times: 1 });
+    await page.goto(origin + '/master/usuarios');
+    await page.getByRole('row').filter({ hasText: 'u6@example.test' }).getByRole('button', { name: 'Consultar acessos' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText('Não foi possível carregar os acessos.').waitFor();
+    const [response] = await Promise.all([
+      page.waitForResponse(res => res.url().endsWith('/usuarios/6/acessos')),
+      dialog.getByRole('button', { name: 'Tentar novamente' }).click(),
+    ]);
+    expect(response.status()).toBe(200);
+    await dialog.getByText('Acesso de teste do gestor').waitFor();
+    expect(await dialog.getByText('u6@example.test').count()).toBe(1);
+  }, 60000);
+
   it('QA-14 Master dispara recuperação, revoga a sessão e o link é de uso único', async () => {
     await openMasterPage();
     const target = await browser.newContext();
@@ -314,10 +373,14 @@ describe.runIf(runExpandedMatrix)('matriz ampliada do Master', () => {
     await openMasterPage();
     const staff = await browser.newContext();
     try {
+      await restrictToOrigin(staff);
       const email = 'u7@example.test';
       const authUrl = origin + '/api/auth';
       const login = () => staff.request.post(authUrl + '/login', { data: { email, senha: fixture.PASSWORD } });
       expect((await login()).ok()).toBe(true);
+      const staffPage = await staff.newPage();
+      await staffPage.goto(origin + '/admin/reservas');
+      await staffPage.getByRole('button', { name: 'Nova reserva', exact: true }).waitFor();
       await page.goto(origin + '/master/usuarios');
       const row = page.getByRole('row').filter({ hasText: email });
       for (const [control, confirm, active] of [['Desativar', 'Desativar', 0], ['Ativar', 'Reativar', 1]]) {
@@ -329,6 +392,10 @@ describe.runIf(runExpandedMatrix)('matriz ampliada do Master', () => {
         expect(changed.ok()).toBe(true);
         expect(await changed.json()).toMatchObject({ ativo: active });
         expect((await staff.request.get(authUrl + '/me')).status()).toBe(401);
+        if (!active) {
+          await staffPage.reload();
+          await staffPage.waitForURL('**/login');
+        }
       }
       expect((await login()).ok()).toBe(true);
       expect((await staff.request.get(authUrl + '/me')).ok()).toBe(true);
@@ -588,6 +655,7 @@ describe.runIf(runExpandedMatrix)('matriz ampliada de lacunas do Master', () => 
   it('LAC-06 Master filtra registros por arena e vê a sessão válida da equipe', async () => {
     const event = 'Evento sintético LAC-06';
     const staff = await browser.newContext();
+    await db.runAsync("UPDATE Arenas SET nome='Árena A' WHERE id=1");
     await db.runAsync("INSERT INTO LogsAuditoria(tenant_id,usuario_id,evento,detalhes) VALUES(1,1,?,'Detalhe sintético da arena A'),(2,4,?,'Detalhe sintético da arena B')", [event, event]);
     try {
       await openMasterPage();
@@ -596,12 +664,15 @@ describe.runIf(runExpandedMatrix)('matriz ampliada de lacunas do Master', () => 
       });
       expect(login.ok()).toBe(true);
       await page.goto(origin + '/master/auditoria');
+      const arenaFilter = page.getByRole('combobox').filter({ has: page.locator('option[value="Árena A"]') });
+      await expect.poll(() => arenaFilter.locator('option').allTextContents())
+        .toEqual(['Todas as arenas', 'Árena A', 'Arena B']);
+      await arenaFilter.selectOption('Árena A');
       const search = page.getByPlaceholder('Buscar pelo nome da arena...');
-      await search.fill('Arena A');
       const items = page.getByRole('listitem');
       await items.filter({ hasText: 'Detalhe sintético da arena A' }).waitFor();
       expect(await items.filter({ hasText: 'Detalhe sintético da arena B' }).count()).toBe(0);
-      await items.filter({ hasText: 'usuário(s) com sessão válida' }).filter({ hasText: 'Arena A' }).waitFor();
+      await items.filter({ hasText: 'usuário(s) com sessão válida' }).filter({ hasText: 'Árena A' }).waitFor();
       await search.fill('Nenhum resultado LAC-06');
       await page.getByText('Nenhum log encontrado para esta arena.', { exact: true }).waitFor();
     } finally {

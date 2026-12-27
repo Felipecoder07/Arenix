@@ -9,6 +9,7 @@ const fixture = require('./helpers/securityFixture.cjs');
 const { db } = fixture;
 vi.spyOn(require('../src/services/emailService'),'sendEmail').mockResolvedValue(true);
 let server, vite, browser, context, page, origin;
+const visible = process.env.ARENIX_E2E_VISIBLE === '1';
 
 beforeAll(async () => {
   await fixture.initialize();
@@ -29,11 +30,14 @@ beforeAll(async () => {
   app = require('../src/app');
   // Use the installed Edge on Windows; CI can install Chromium via Playwright.
   const channel = process.env.SECURITY_BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : undefined);
-  browser = await chromium.launch({headless:true,...(channel ? {channel} : {})});
+  browser = await chromium.launch({
+    headless: !visible, ...(channel ? {channel} : {}),
+    ...(visible ? { args: ['--start-maximized'] } : {}),
+  });
 }, 60000);
 beforeEach(async () => {
   await fixture.seed();
-  context = await browser.newContext();
+  context = await browser.newContext(visible ? { viewport: null } : {});
   // No third-party fonts, analytics, identity or payment traffic from tests.
   await context.route('**/*',route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   const response = await context.request.post(origin+'/api/auth/login',{data:{email:'u1@example.test',senha:fixture.PASSWORD}});
@@ -96,7 +100,7 @@ it('active upload is rejected and navigating to HTML under uploads cannot execut
   expect((await response.json()).error).toContain('Formato permitido');
   // The file really exists: a missing-file 404 would not prove upload filtering.
   const name = 'security-fixture-'+randomUUID()+'.html';
-  const target = path.resolve(__dirname,'../uploads',name);
+  const target = path.join(require('../src/config/runtimePaths').uploadsDir(), name);
   await fs.copyFile(path.join(__dirname,'fixtures/active-upload.html'),target,constants.COPYFILE_EXCL);
   try {
     const navigation = await page.goto(origin+'/uploads/'+name);

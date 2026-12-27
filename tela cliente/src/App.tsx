@@ -165,6 +165,22 @@ function resolveCoverUrl(rawCover?: string): string {
   return `${BACKEND_URL}${rawCover}`;
 }
 
+type AvailabilityResult =
+  | { key: string; status: 'ready'; slots: Slot[] }
+  | { key: string; status: 'error' };
+
+function getSlotBlock(hour: number): Slot['block'] {
+  if (hour < 12) return 'manha';
+  if (hour < 18) return 'tarde';
+  return 'noite';
+}
+
+function getSlotStatus(status: string): Slot['status'] {
+  if (status === 'disponivel') return 'free';
+  if (status === 'passado') return 'past';
+  return 'busy';
+}
+
 export default function App() {
   const pixRecovery = usePixRecovery();
   const [slug] = useState<string>(getSlugFromPath);
@@ -174,7 +190,7 @@ export default function App() {
   const [courtId, setCourtId] = useState<string>('');
   const [selectedSport, setSelectedSport] = useState<string>('Todos');
   const [dateISO, setDateISO] = useState<string>(() => getLocalDateISO());
-  const [slots, setSlots] = useState<Slot[]>([]);
+  const [availability, setAvailability] = useState<AvailabilityResult | null>(null);
 
   // Status da API
   const [loading, setLoading] = useState(true);
@@ -369,8 +385,13 @@ export default function App() {
   }, [filteredCourts, courtId]);
 
   const [refreshCount, setRefreshCount] = useState(0);
+  const availableSport = selectedSport === 'Todos'
+    ? courts.find(c => c.id === courtId)?.modalities?.[0] || 'Beach Tennis'
+    : selectedSport;
+  const availabilityKey = JSON.stringify([slug, courtId, dateISO, selectedSport, availableSport, refreshCount]);
+  const currentAvailability = availability?.key === availabilityKey ? availability : null;
 
-  // Auto-refresh silencioso da disponibilidade ao retornar para a aba ou desbloquear o celular
+  // Revalida a disponibilidade ao retornar para a aba ou desbloquear o celular
   useEffect(() => {
     let lastRefresh = Date.now();
     const handleRevalidate = () => {
@@ -394,35 +415,36 @@ export default function App() {
   // 4. Carregar Matriz de Disponibilidade de Horários com Preço Específico por Esporte
   useEffect(() => {
     if (!courtId || notFound || blockedMsg) return;
+    const request = new AbortController();
     const url = `${BACKEND_URL}/api/public/tenant/${slug}/disponibilidade?data=${dateISO}&quadra_id=${courtId}&esporte=${encodeURIComponent(selectedSport)}`;
-    fetch(url)
-      .then(res => res.json())
-      .then(data => {
-        if (data.quadras && data.quadras.length > 0) {
-          const qData = data.quadras[0];
-          const activeCourt = courts.find(c => c.id === courtId);
-          const activeSport = selectedSport !== 'Todos' ? selectedSport : (activeCourt?.modalities?.[0] || 'Beach Tennis');
-
-          const mappedSlots: Slot[] = qData.slots.map((s: { hora_inicio: string; hora_fim: string; preco: number; status: string }) => {
-            const hInt = Number.parseInt(s.hora_inicio.split(':')[0], 10);
-            const block = hInt < 12 ? 'manha' : hInt < 18 ? 'tarde' : 'noite';
-            return {
-              id: `${courtId}-${dateISO}-${s.hora_inicio}`,
-              courtId: String(courtId),
-              dateISO,
-              start: s.hora_inicio,
-              end: s.hora_fim,
-              price: s.preco,
-              status: s.status === 'disponivel' ? 'free' : s.status === 'passado' ? 'past' : 'busy',
-              block,
-              sport: activeSport
-            };
-          });
-          setSlots(mappedSlots);
-        }
+    fetch(url, { signal: request.signal })
+      .then(res => {
+        if (!res.ok) throw new Error('Falha ao consultar disponibilidade');
+        return res.json();
       })
-      .catch(err => console.error('Erro ao buscar disponibilidade:', err));
-  }, [slug, courtId, dateISO, selectedSport, notFound, blockedMsg, refreshCount, courts]);
+      .then(data => {
+        if (request.signal.aborted) return;
+        if (!Array.isArray(data?.quadras)) throw new Error('Resposta de disponibilidade inválida');
+        const slots: Slot[] = (data.quadras[0]?.slots ?? []).map((s: {
+          hora_inicio: string; hora_fim: string; preco: number; status: string;
+        }) => ({
+          id: `${courtId}-${dateISO}-${s.hora_inicio}`,
+          courtId: String(courtId),
+          dateISO,
+          start: s.hora_inicio,
+          end: s.hora_fim,
+          price: s.preco,
+          status: getSlotStatus(s.status),
+          block: getSlotBlock(Number.parseInt(s.hora_inicio, 10)),
+          sport: availableSport,
+        }));
+        setAvailability({ key: availabilityKey, status: 'ready', slots });
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setAvailability({ key: availabilityKey, status: 'error' });
+      });
+    return () => request.abort();
+  }, [slug, courtId, dateISO, selectedSport, notFound, blockedMsg, availabilityKey, availableSport]);
 
   const [sessionSport, setSessionSport] = useState<string | null>(null);
   const [pendingSlotForSport, setPendingSlotForSport] = useState<Slot | null>(null);
@@ -456,6 +478,8 @@ export default function App() {
 
   // Slots exibidos na grade com preço e modalidade 100% sincronizados em tempo real com o esporte da sessão
   const displaySlots = useMemo(() => {
+    if (currentAvailability?.status !== 'ready') return [];
+    const { slots } = currentAvailability;
     return slots.map(s => {
       let price = s.price;
       let sport = s.sport;
@@ -472,7 +496,7 @@ export default function App() {
         sport: sport || activeSessionSport || 'Esporte'
       };
     });
-  }, [slots, activeSessionSport, court]);
+  }, [currentAvailability, activeSessionSport, court]);
 
   // Executa troca efetiva de quadra
   const executeCourtChange = (newCourtId: string) => {
@@ -894,12 +918,26 @@ export default function App() {
         )}
         <DateCarousel selectedISO={dateISO} onSelect={handleSelectDate} timeZone={arenaTimeZone} />
 
-        <SlotGrid
-          slots={displaySlots}
-          selectedSlotIds={selectedSlots.map(s => s.id)}
-          onSelect={handleToggleSlot}
-          showPrice={selectedSport !== 'Todos' || !!sessionSport}
-        />
+        {courtId && !currentAvailability && <p role="status" className="px-4 py-5 text-sm text-muted">Carregando horários…</p>}
+        {currentAvailability?.status === 'error' && (
+          <section className="px-4 py-5 text-sm">
+            <p role="alert">Não foi possível carregar os horários.</p>
+            <button type="button" className="mt-2 font-semibold underline" onClick={() => setRefreshCount(n => n + 1)}>
+              Tentar novamente
+            </button>
+          </section>
+        )}
+        {currentAvailability?.status === 'ready' && displaySlots.length === 0 && (
+          <p role="status" className="px-4 py-5 text-sm text-muted">Nenhum horário encontrado para esta seleção.</p>
+        )}
+        {currentAvailability?.status === 'ready' && displaySlots.length > 0 && (
+          <SlotGrid
+            slots={displaySlots}
+            selectedSlotIds={selectedSlots.map(s => s.id)}
+            onSelect={handleToggleSlot}
+            showPrice={selectedSport !== 'Todos' || !!sessionSport}
+          />
+        )}
 
         {/* Rodapé Elegante com Selo da Plataforma */}
         <footer className="mt-6 pt-4 pb-2 border-t border-edge/60 text-center px-4">

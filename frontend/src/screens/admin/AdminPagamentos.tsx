@@ -138,11 +138,25 @@ export function AdminPagamentos() {
   const user = getStoredUser();
   const userName = user?.nome || 'fefe';
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!clientPortalUrl) return;
-    navigator.clipboard.writeText(clientPortalUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2500);
+    setCopied(false);
+    try {
+      await navigator.clipboard.writeText(clientPortalUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    } catch {
+      showToast('Não foi possível copiar o link. Selecione o endereço para copiar manualmente.', 'error');
+    }
+  };
+
+  const handleCopyPix = async () => {
+    try {
+      await navigator.clipboard.writeText(copiaCola);
+      showToast('Chave Pix copiada!', 'success');
+    } catch {
+      showToast('Não foi possível copiar o código Pix. Selecione o código para copiar manualmente.', 'error');
+    }
   };
 
   const handleOpen = () => {
@@ -411,7 +425,7 @@ ${hand} ${clientPortalUrl}`;
     setRpMetodo('');
     setPagamentosReserva([]);
     setActiveModal('registrar-pagamento');
-    carregarHistoricoPagamentos(reserva.id);
+    void carregarHistoricoPagamentos(reserva.id);
   };
 
   // Abrir Modal de Estorno
@@ -422,7 +436,7 @@ ${hand} ${clientPortalUrl}`;
     setPagamentoEstornoId(null);
     setRefundResult('');
     setActiveModal('estornar-pagamento');
-    carregarHistoricoPagamentos(reserva.id);
+    void carregarHistoricoPagamentos(reserva.id);
   };
 
   // Salvar Pagamento
@@ -760,8 +774,10 @@ ${hand} ${clientPortalUrl}`;
 
                 {showPortalMenu && (
                   <>
-                    <div
-                      className="fixed inset-0 z-40"
+                    <button
+                      type="button"
+                      aria-label="Fechar menu do Portal do Cliente"
+                      className="fixed inset-0 z-40 border-none bg-transparent"
                       onClick={() => setShowPortalMenu(false)}
                     />
                     <div className="absolute right-0 mt-2 w-80 bg-[#F7F2EA] outline outline-1 outline-[#E6DED2] rounded-[16px] shadow-xl p-4 z-50 animate-scale-in">
@@ -792,7 +808,8 @@ ${hand} ${clientPortalUrl}`;
                         />
                         <button
                           type="button"
-                          onClick={handleCopy}
+                          onClick={() => { void handleCopy(); }}
+                          aria-label={copied ? 'Link copiado' : 'Copiar link'}
                           className={`p-1.5 rounded-lg border-none cursor-pointer flex items-center gap-1 transition-all ${
                             copied
                               ? 'bg-[#EAF9F0] text-[#138A4B]'
@@ -1631,10 +1648,7 @@ ${hand} ${clientPortalUrl}`;
                           <button 
                             type="button" 
                             style={{ background: 'rgba(47, 133, 90, 0.1)', color: '#2F855A', border: 'none', padding: '6px 12px', borderRadius: '4px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
-                            onClick={() => {
-                              navigator.clipboard.writeText(copiaCola);
-                              showToast('Chave Pix copiada!', 'success');
-                            }}
+                            onClick={() => { void handleCopyPix(); }}
                           >
                             Copiar
                           </button>

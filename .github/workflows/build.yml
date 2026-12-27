@@ -22,18 +22,28 @@ jobs:
           node-version: '24.15.0'
       - name: Install dependencies
         run: |
-          npm ci --prefix backend
-          npm ci --prefix frontend
-          npm ci --prefix 'tela cliente'
+          npm ci --ignore-scripts --prefix backend
+          npm ci --ignore-scripts --prefix frontend
+          npm ci --ignore-scripts --prefix 'tela cliente'
       - name: Audit backend runtime dependencies
         run: npm audit --omit=dev --audit-level=high --prefix backend
+      - name: Prepare required backend native modules
+        working-directory: backend
+        run: npm rebuild bcrypt sqlite3 --foreground-scripts
       - name: Install Chromium for browser tests
         working-directory: backend
         run: npx --no-install playwright install --with-deps chromium
       - name: Validate
         env:
           MASTER_BROWSER_ARTIFACTS_DIR: ${{ runner.temp }}/master-browser
-        run: npm run validate
+        run: npm run validate -- --coverage
+      - name: Preserve coverage for SonarQube
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arenix-sonar-coverage
+          path: artifacts/sonar-coverage/lcov.info
+          if-no-files-found: error
+          overwrite: true
       - name: Show validation results on failure
         if: failure()
         run: |
@@ -61,6 +71,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0 # Shallow clones should be disabled for a better relevancy of analysis
+      - name: Download coverage from validation
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: arenix-sonar-coverage
+          path: artifacts/sonar-coverage
+      - name: Check coverage report
+        run: test -s artifacts/sonar-coverage/lcov.info
       - name: Check SonarQube credentials
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

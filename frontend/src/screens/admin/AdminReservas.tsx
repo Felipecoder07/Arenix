@@ -317,12 +317,22 @@ export function AdminReservas() {
   const user = getStoredUser();
   const userName = user?.nome || 'fefe';
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     if (!clientPortalUrl) return;
-    navigator.clipboard.writeText(clientPortalUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2500);
+    setCopied(false);
+    try {
+      await navigator.clipboard.writeText(clientPortalUrl);
+      setCopied(true);
+    } catch {
+      showToast('Não foi possível copiar o link. Selecione o endereço para copiar manualmente.', 'error');
+    }
   };
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2500);
+    return () => clearTimeout(timer);
+  }, [copied]);
 
   const handleOpen = () => {
     if (!clientPortalUrl) return;
@@ -337,22 +347,29 @@ export function AdminReservas() {
     window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(messageText)}`, '_blank');
   };
 
-  const fetchNotifications = async () => {
-    try {
-      const res = await fetch('/api/auth/comunicados/ativos', { headers: {} });
-      if (res.ok) {
-        const data = await res.json();
-        setNotifications(data);
-      }
-    } catch {
-      // Ignora erro
-    }
-  };
-
   useEffect(() => {
-    fetchNotifications();
-    const interval = setInterval(fetchNotifications, 60000);
-    return () => clearInterval(interval);
+    const request = new AbortController();
+    let loading = false;
+    const loadNotifications = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const res = await fetch('/api/auth/comunicados/ativos', { signal: request.signal });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!request.signal.aborted) setNotifications(data);
+      } catch {
+        // Uma consulta de comunicados indisponível não bloqueia a Agenda.
+      } finally {
+        loading = false;
+      }
+    };
+    void loadNotifications();
+    const interval = setInterval(() => { void loadNotifications(); }, 60000);
+    return () => {
+      clearInterval(interval);
+      request.abort();
+    };
   }, []);
 
   // Controle de Visualização e Filtros
@@ -525,6 +542,15 @@ export function AdminReservas() {
     setTimeout(() => setToast(null), 4000);
   };
 
+  const copyPixCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast('Chave Pix copiada para a área de transferência!', 'success');
+    } catch {
+      showToast('Não foi possível copiar o código Pix. Selecione o código para copiar manualmente.', 'error');
+    }
+  };
+
   const fetchGrade = useCallback(async (background = false) => {
     gradeRequest.current?.abort();
     const request = new AbortController();
@@ -608,23 +634,20 @@ export function AdminReservas() {
   }, [activeModal, selectedReserva, pixCharge, fetchGrade]);
 
   useEffect(() => {
-    const fetchGerais = async () => {
+    const request = new AbortController();
+    async function loadList<T>(url: string, update: (items: T[]) => void) {
       try {
-        const resCl = await fetch('/api/clientes', { headers: {} });
-        if (resCl.ok) {
-          const cl = await resCl.json();
-          setClientes(cl);
-        }
-        const resQd = await fetch('/api/quadras', { headers: {} });
-        if (resQd.ok) {
-          const qd = await resQd.json();
-          setQuadras(qd);
-        }
+        const response = await fetch(url, { signal: request.signal });
+        if (!response.ok) return;
+        const items = await response.json();
+        if (!request.signal.aborted && Array.isArray(items)) update(items);
       } catch (err) {
-        console.warn('Erro ao carregar dados auxiliares:', err);
+        if (!request.signal.aborted) console.warn('Erro ao carregar dados da Agenda:', url, err);
       }
-    };
-    fetchGerais();
+    }
+    void loadList<Cliente>('/api/clientes', setClientes);
+    void loadList<Quadra>('/api/quadras', setQuadras);
+    return () => request.abort();
   }, []);
 
   useEffect(() => {
@@ -697,11 +720,13 @@ export function AdminReservas() {
   useEffect(() => {
     if (!selectedReservaId) return;
 
+    const request = new AbortController();
     const fetchPagos = async () => {
       try {
-        const res = await fetch(`/api/pagamentos/reserva/${selectedReservaId}`, { headers: {} });
+        const res = await fetch(`/api/pagamentos/reserva/${selectedReservaId}`, { signal: request.signal });
         if (res.ok) {
           const pags = await res.json();
+          if (request.signal.aborted || !Array.isArray(pags)) return;
           const totalPago = pags.reduce((acc: number, curr: { valor: number }) => acc + (curr.valor || 0), 0);
           setSelectedReserva((prev) =>
             prev?.id === selectedReservaId && prev.valor_pago !== totalPago
@@ -710,10 +735,11 @@ export function AdminReservas() {
           );
         }
       } catch (err) {
-        console.warn('Erro ao carregar pagamentos da reserva:', err);
+        if (!request.signal.aborted) console.warn('Erro ao carregar pagamentos da reserva:', err);
       }
     };
-    fetchPagos();
+    void fetchPagos();
+    return () => request.abort();
   }, [selectedReservaId]);
 
   // Recalcular horários disponíveis da reserva
@@ -1752,7 +1778,7 @@ export function AdminReservas() {
                       className="flex-1 bg-transparent text-xs text-[#071915] font-mono outline-none truncate select-all"
                     />
                     <button
-                      onClick={handleCopy}
+                      onClick={() => { void handleCopy(); }}
                       className="px-2 py-1 rounded bg-[#F7F2EA] hover:bg-[#EFEAE2] border border-[#E6DED2] text-[#071915] text-[11px] font-bold flex items-center gap-1 transition-colors shrink-0"
                     >
                       {copied ? <Check size={12} className="text-[#008A5A]" /> : <Copy size={12} />}
@@ -3234,8 +3260,7 @@ export function AdminReservas() {
                       type="button"
                       className="btn-ghost btn-sm"
                       onClick={() => {
-                        navigator.clipboard.writeText(pixCharge.copiaCola);
-                        showToast('Chave Pix copiada para a área de transferência!', 'success');
+                        void copyPixCode(pixCharge.copiaCola);
                       }}
                     >
                       Copiar

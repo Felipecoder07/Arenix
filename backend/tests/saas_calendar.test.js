@@ -27,6 +27,16 @@ const invoices = () => db.allAsync('SELECT * FROM FaturasSaaS WHERE tenant_id=1 
 
 const cancelPath = '/api/tenant/assinatura/cancelamento';
 
+it('a vigência mais longa prevalece mesmo quando a fatura mais recente tem período menor', async () => {
+  vi.spyOn(dates, 'getTodayString').mockReturnValue('2030-01-20');
+  await db.runAsync("UPDATE Arenas SET trial_expira_em='2030-03-01' WHERE id=1");
+  await invoice('2030-01-17', 'anual');
+  await invoice('2030-04-17', 'mensal');
+  const admin = await fixture.login(app, actors.admin);
+  const { body } = await auth(request(app).get(cancelPath), admin).expect(200);
+  expect(body).toMatchObject({ encerra_em: '2031-01-17', efeito_imediato: false });
+});
+
 it.each([
   ['trial', '2030-01-10', '2030-01-17'],
   ['mensal', '2030-01-20', '2030-02-17'],

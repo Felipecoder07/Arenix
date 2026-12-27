@@ -71,8 +71,8 @@ async function prepararParaUsuario(usuarioId) {
   });
 }
 
-async function enviar(tentativa) {
-  if (enviosAtivos.has(tentativa.tentativaId)) return false;
+async function enviarComResultado(tentativa) {
+  if (enviosAtivos.has(tentativa.tentativaId)) return 'enviando';
   enviosAtivos.add(tentativa.tentativaId);
   let estado = 'falhou';
   try {
@@ -104,7 +104,24 @@ async function enviar(tentativa) {
   } finally {
     enviosAtivos.delete(tentativa.tentativaId);
   }
-  return estado === 'aceito';
+  return estado;
+}
+
+async function enviar(tentativa) {
+  return (await enviarComResultado(tentativa)) === 'aceito';
+}
+
+async function enviarComEsperaLimitada(tentativa) {
+  // A resposta pode sair antes do SMTP. O serviço continua registrando o resultado.
+  let timer;
+  try {
+    return await Promise.race([
+      enviarComResultado(tentativa),
+      new Promise(resolve => { timer = setTimeout(() => resolve('enviando'), 4000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function reenviar(arenaId) {
@@ -119,4 +136,4 @@ async function reenviar(arenaId) {
   return { ativacao_responsavel: await obterEstado(arenaId), email_enviado: emailEnviado };
 }
 
-module.exports = { registrarResponsavel, prepararParaUsuario, enviar, reenviar, obterEstado };
+module.exports = { registrarResponsavel, prepararParaUsuario, enviar, enviarComEsperaLimitada, reenviar, obterEstado };

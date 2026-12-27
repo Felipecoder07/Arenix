@@ -128,7 +128,9 @@ export function MasterAuditoria() {
           </div>
           <Select className="w-auto" value={arenaSearch} onChange={(e) => setArenaSearch(e.target.value)}>
             <option value="">Todas as arenas</option>
-            {[...new Set(auditLogs.map(log => log.arena_nome).filter((name): name is string => Boolean(name)))].sort().map(name => <option key={name} value={name}>{name}</option>)}
+            {[...new Set(auditLogs.map(log => log.arena_nome).filter((name): name is string => Boolean(name)))]
+              .sort((a, b) => a.localeCompare(b, 'pt-BR'))
+              .map(name => <option key={name} value={name}>{name}</option>)}
           </Select>
         </div>
         {arenaSearch && crossLogs.length === 0 ? (

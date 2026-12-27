@@ -47,17 +47,6 @@ export interface Invoice {
   method?: 'cartao' | 'boleto' | 'pix' | 'manual';
 }
 
-export interface AuditEntry {
-  id: string;
-  actor: string;
-  action: string;
-  target: string;
-  arenaId?: string;
-  arenaName?: string;
-  at: string;
-  ip: string;
-}
-
 export interface Banner {
   id: string;
   message: string;
@@ -182,18 +171,6 @@ export const INVOICES: Invoice[] = ARENAS.flatMap((a) =>
     };
   }),
 );
-
-export const AUDIT: AuditEntry[] = [
-  { id: 'a1', actor: 'master@courtmanager.com', action: 'Bloqueou arena', target: a(0), arenaId: ARENAS[0].id, arenaName: ARENAS[0].name, at: isoDaysAgo(0.02), ip: '200.143.0.10' },
-  { id: 'a2', actor: 'master@courtmanager.com', action: 'Editou plano Pro', target: 'Pro', at: isoDaysAgo(0.3), ip: '200.143.0.10' },
-  { id: 'a3', actor: 'master@courtmanager.com', action: 'Resetou senha de usuário', target: USERS[2].email, arenaId: USERS[2].arenaId, arenaName: USERS[2].arenaName, at: isoDaysAgo(1.2), ip: '200.143.0.10' },
-  { id: 'a4', actor: 'master@courtmanager.com', action: 'Ativou modo manutenção', target: 'global', at: isoDaysAgo(3), ip: '200.143.0.10' },
-  { id: 'a5', actor: 'master@courtmanager.com', action: 'Inspecionou arena', target: a(1), arenaId: ARENAS[1].id, arenaName: ARENAS[1].name, at: isoDaysAgo(4.5), ip: '200.143.0.10' },
-  { id: 'a6', actor: 'master@courtmanager.com', action: 'Cadastrou arena manualmente', target: a(2), arenaId: ARENAS[2].id, arenaName: ARENAS[2].name, at: isoDaysAgo(6), ip: '200.143.0.10' },
-  { id: 'a7', actor: 'master@courtmanager.com', action: 'Enviou broadcast', target: 'Todas as arenas', at: isoDaysAgo(9), ip: '200.143.0.10' },
-  { id: 'a8', actor: 'master@courtmanager.com', action: 'Registrou pagamento manual', target: a(3), arenaId: ARENAS[3].id, arenaName: ARENAS[3].name, at: isoDaysAgo(12), ip: '200.143.0.10' },
-];
-function a(i: number) { return ARENAS[i].name; }
 
 export const BANNERS: Banner[] = [
   { id: 'b1', message: 'Manutenção programada neste sábado das 02h às 04h.', audience: 'all', audienceLabel: 'Todas as arenas', channel: 'alerta', createdAt: isoDaysAgo(2), expiresAt: isoDaysFromNow(3), active: true },

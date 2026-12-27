@@ -1,9 +1,40 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { MasterComunicacao } from '../src/screens/MasterComunicacao';
 import { MasterUsuarios } from '../src/screens/MasterUsuarios';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+test('mantém o histórico do usuário atual quando chega uma resposta de outra arena', async () => {
+  const old = Promise.withResolvers<{ ok: boolean; json: () => Promise<unknown> }>();
+  const users = [
+    { id: 1, nome: 'Gestor A', email: 'a@example.test', role: 'Administrador', ativo: 1, arenaId: 1, arenaName: 'Arena A' },
+    { id: 2, nome: 'Gestor B', email: 'b@example.test', role: 'Administrador', ativo: 1, arenaId: 2, arenaName: 'Arena B' },
+  ];
+  const result = (body: unknown) => ({ ok: true, json: async () => body });
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/1/acessos')) return old.promise;
+    if (url.endsWith('/2/acessos')) return result([{ evento: 'Acesso Arena B', criado_em: '2026-12-17T12:00:00Z' }]);
+    return result(url.endsWith('/usuarios') ? users : []);
+  }));
+  render(<MasterUsuarios />);
+  const open = async (email: string) => {
+    const row = (await screen.findByText(email)).closest('tr');
+    expect(row).not.toBeNull();
+    fireEvent.click(within(row!).getByRole('button', { name: 'Consultar acessos' }));
+  };
+  await open('a@example.test');
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Fechar' }));
+  await open('b@example.test');
+  await screen.findByText('Acesso Arena B');
+  expect(screen.getByRole('dialog', { name: 'Últimos acessos', description: 'b@example.test' })).toBeInTheDocument();
+  await act(async () => {
+    old.resolve(result([{ evento: 'Acesso Arena A', criado_em: '2026-12-17T12:00:00Z' }]));
+  });
+  expect(screen.getByText('Acesso Arena B')).toBeInTheDocument();
+  expect(screen.queryByText('Acesso Arena A')).toBeNull();
+});
 
 test('agendar exige horário futuro e transmite o instante com fuso', async () => {
   const writes: Record<string, unknown>[] = [];

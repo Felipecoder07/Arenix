@@ -31,6 +31,7 @@
     "sqlite3": "^6.0.1"
   },
   "devDependencies": {
+    "@vitest/coverage-v8": "4.1.11",
     "playwright": "^1.63.0",
     "supertest": "^7.2.2",
     "vitest": "^4.1.10"

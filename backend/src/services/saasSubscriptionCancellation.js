@@ -14,7 +14,9 @@ async function resumo(tenantId, hoje = dates.getTodayString()) {
   const paidCoverage = invoices.filter(f => f.status === 'Paga' && f.ajuste_plano !== 'proporcional'
     && !f.cancelada_por_encerramento && f.data_vencimento < (f.cobertura_substituida_em || fimPeriodo(f, arena.dia_vencimento)))
     .map(f => f.cobertura_substituida_em || fimPeriodo(f, arena.dia_vencimento));
-  const encerraEm = arena.assinatura_encerra_em || [hoje, arena.trial_expira_em, ...paidCoverage].filter(Boolean).sort().at(-1);
+  // Dates are stored as YYYY-MM-DD, so their string order matches calendar order.
+  const encerraEm = arena.assinatura_encerra_em || [arena.trial_expira_em, ...paidCoverage]
+    .reduce((maisTarde, data) => data && data > maisTarde ? data : maisTarde, hoje);
   const emAberto = invoices.filter(f => ['Pendente', 'Atrasada'].includes(f.status));
   const aCancelar = arena.assinatura_encerra_em
     ? []

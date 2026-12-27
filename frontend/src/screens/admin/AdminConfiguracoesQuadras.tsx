@@ -4,7 +4,7 @@ import { ToastLayer } from "../../components/ToastLayer";
 import { TeamRecentActivity } from '../../components/TeamRecentActivity';
 import { ArenaPortalButton } from '../../components/ArenaPortalButton';
 import { ArenaClosure } from '../../components/admin/ArenaClosure';
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { apiFetch as fetch } from "../../utils/apiFetch";
 import { getStoredUser, clearSession } from "../../utils/session";
 import { AdminArenaConfiguracoes } from "./AdminArenaConfiguracoes";
@@ -228,6 +228,9 @@ export function AdminConfiguracoesQuadras() {
   const [formUsuarioNome, setFormUsuarioNome] = useState("");
   const [formUsuarioEmail, setFormUsuarioEmail] = useState("");
   const [formUsuarioPerfil, setFormUsuarioPerfil] = useState("");
+  const [salvandoUsuario, setSalvandoUsuario] = useState(false);
+  const saveUsuarioInFlight = useRef(false);
+  const [inviteNotice, setInviteNotice] = useState("");
 
   // Modal transferir administração
   const [modalTransferirOpen, setModalTransferirOpen] = useState(false);
@@ -730,17 +733,37 @@ export function AdminConfiguracoesQuadras() {
 
   const handleSaveUsuario = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveUsuarioInFlight.current) return;
+    saveUsuarioInFlight.current = true;
+    setSalvandoUsuario(true);
+    if (!editingUsuario) setInviteNotice("");
     try {
       const body = { nome: formUsuarioNome, email: formUsuarioEmail, perfil: formUsuarioPerfil };
       const url = editingUsuario ? `/api/usuarios/${editingUsuario.id}` : "/api/usuarios";
       const method = editingUsuario ? "PUT" : "POST";
       const res = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.error || "Erro ao salvar"); }
-      showToast(editingUsuario ? "Usuário atualizado!" : "Usuário criado e convite enviado!");
+      if (editingUsuario) {
+        showToast("Usuário atualizado!");
+      } else {
+        const result = await res.json().catch(() => null);
+        if (result?.email_enviado === true && result.convite_status === "aceito") {
+          setInviteNotice("Usuário criado. O serviço de e-mail aceitou o convite de ativação para envio.");
+        } else if (result?.convite_status === "falhou") {
+          setInviteNotice("Usuário criado, mas o convite não foi enviado. Oriente o colaborador a usar “Esqueci minha senha” para solicitar outro link.");
+        } else if (result?.convite_status === "enviando") {
+          setInviteNotice("Usuário criado. O envio do convite ainda está em andamento. Se o e-mail não chegar, oriente o colaborador a usar “Esqueci minha senha”.");
+        } else {
+          setInviteNotice("Usuário criado. O envio do convite não foi confirmado. Se o e-mail não chegar, oriente o colaborador a usar “Esqueci minha senha”.");
+        }
+      }
       setModalUsuarioOpen(false);
-      loadUsuarios();
+      void loadUsuarios();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Erro ao salvar");
+    } finally {
+      saveUsuarioInFlight.current = false;
+      setSalvandoUsuario(false);
     }
   };
 
@@ -1836,6 +1859,11 @@ export function AdminConfiguracoesQuadras() {
                   </div>
                 </div>
 
+                {inviteNotice && (
+                  <p role="status" className="mx-5 my-3 rounded-lg border border-[#E6DED2] bg-[#FAF8F4] p-3 text-sm text-[#51564F]">
+                    {inviteNotice}
+                  </p>
+                )}
                 {/* Colunas Usuários */}
                 <div className="w-full overflow-x-auto custom-scrollbar">
                   <div className="w-full min-w-[760px]">
@@ -3839,6 +3867,7 @@ export function AdminConfiguracoesQuadras() {
                 type="button"
                 onClick={() => setModalUsuarioOpen(false)}
                 data-pencil-name="Fechar modal refinado"
+                disabled={salvandoUsuario}
                 className="box-border w-[34px] shrink-0 h-[34px] flex flex-row justify-center items-center bg-[#F2EEE7] hover:bg-[#e8e2d8] transition-colors rounded-[10px] cursor-pointer"
                 title="Fechar"
               >
@@ -3974,6 +4003,7 @@ export function AdminConfiguracoesQuadras() {
                   <button
                     type="button"
                     onClick={handleDeleteUsuario}
+                    disabled={salvandoUsuario}
                     className="box-border h-[42px] px-[16px] flex flex-row items-center justify-center bg-[#FFF3F3] outline outline-1 outline-[#F7CACA] -outline-offset-1 rounded-[10px] text-[12px] text-[#B01F24] font-bold hover:bg-red-100 transition-colors cursor-pointer"
                   >
                     Remover acesso
@@ -3987,6 +4017,7 @@ export function AdminConfiguracoesQuadras() {
                     type="button"
                     onClick={() => setModalUsuarioOpen(false)}
                     data-pencil-name="Cancelar refinado"
+                    disabled={salvandoUsuario}
                     className="box-border w-fit shrink-0 h-[42px] flex flex-row p-[0px_17px] justify-start items-center bg-[#FFFFFF] outline outline-1 outline-[#D5CCC0] -outline-offset-1 rounded-[10px] hover:bg-neutral-50 transition-colors cursor-pointer"
                   >
                     <div
@@ -3999,6 +4030,7 @@ export function AdminConfiguracoesQuadras() {
                   <button
                     type="submit"
                     data-pencil-name="Criar usuário refinado"
+                    disabled={salvandoUsuario}
                     className="box-border w-fit shrink-0 h-[42px] shadow-[0px_6px_14px_#07191533] flex flex-row gap-[8px] p-[0px_18px] justify-start items-center bg-[#071915] rounded-[10px] hover:bg-neutral-800 transition-colors cursor-pointer"
                   >
                     <UserPlus className="w-[15px] h-[15px] text-[#C9FF3B]" />
@@ -4006,7 +4038,7 @@ export function AdminConfiguracoesQuadras() {
                       data-pencil-name="Texto criar refinado"
                       className="text-[12px]/[normal] box-border text-[#FFFFFF] font-[Inter,system-ui,sans-serif] font-extrabold text-left whitespace-nowrap"
                     >
-                      {editingUsuario ? "Salvar alterações" : "Criar usuário"}
+                      {salvandoUsuario ? "Salvando…" : editingUsuario ? "Salvar alterações" : "Criar usuário"}
                     </div>
                   </button>
                 </div>
