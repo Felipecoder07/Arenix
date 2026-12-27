@@ -480,6 +480,9 @@ describe('rodada complementar', () => {
   it('cliente atualiza o nome no perfil do portal e consulta o valor persistido', async () => {
     await athleteLogin();
     await page.getByRole('button', { name: 'Meu Perfil', exact: true }).click();
+    // O nome inicial vem da sessão; o CPF é preenchido somente após carregar o perfil.
+    await expect.poll(() => page.getByPlaceholder('000.000.000-00').inputValue(), { timeout: 10000 })
+      .toBe('11111111111');
     const name = 'Atleta Perfil Atualizado';
     await page.getByPlaceholder('Seu Nome Completo').fill(name);
     const [saved] = await Promise.all([
@@ -487,10 +490,13 @@ describe('rodada complementar', () => {
       page.getByRole('button', { name: 'Salvar Dados Pessoais' }).click(),
     ]);
     expect(saved.ok()).toBe(true);
+    expect(saved.request().postDataJSON()).toMatchObject({ nome: name });
     await page.getByText('Dados pessoais atualizados!').waitFor();
+    expect(await db.getAsync('SELECT nome FROM Clientes WHERE id=1 AND tenant_id=1')).toEqual({ nome: name });
     await page.reload();
     await page.getByRole('button', { name: 'Meu Perfil', exact: true }).click();
-    expect(await page.getByPlaceholder('Seu Nome Completo').inputValue()).toBe(name);
+    await expect.poll(() => page.getByPlaceholder('Seu Nome Completo').inputValue(), { timeout: 10000 })
+      .toBe(name);
   }, 60000);
 });
 
